@@ -42,6 +42,8 @@ mod http_metrics;
 mod read_metrics;
 #[cfg(all(test, any(feature = "opendal-oss", feature = "opendal-s3")))]
 mod read_metrics_tests;
+#[cfg(test)]
+mod write_tests;
 
 fn storage_error(
     operation: impl AsRef<str>,
@@ -581,6 +583,8 @@ pub struct OpendalWriter {
     pos: i64,
     chunk: BytesMut,
     chunk_size: usize,
+    write_concurrent: usize,
+    exact_write_chunks: bool,
     writer: Option<opendal::Writer>,
     /// Hard upper bound for one chunk upload or abort, including opendal's own
     /// retries.
@@ -669,9 +673,15 @@ impl OpendalWriter {
     /// Upload one chunk without the outer deadline; see [`Writer::write_chunk`].
     async fn write_chunk_inner(&mut self, chunk: DataSlice) -> FsResult<i64> {
         if self.writer.is_none() {
+            let mut writer = self.operator.writer_with(&self.object_path);
+            // OpenDAL's exact chunk mode holds a full part until the next write.
+            // Keep the original upload timing and streaming boundaries on untuned mounts.
+            if self.exact_write_chunks {
+                writer = writer.chunk(self.chunk_size);
+            }
             self.writer = Some(
-                self.operator
-                    .writer(&self.object_path)
+                writer
+                    .concurrent(self.write_concurrent)
                     .await
                     .map_err(|e| opendal_error("Failed to create writer", &self.object_path, e))?,
             );
@@ -792,6 +802,9 @@ pub struct OpendalFileSystem {
     read_chunk_size: usize,
     /// Concurrent sequential Range requests per object, configured through OpendalConf.
     read_concurrent: usize,
+    write_chunk_size: usize,
+    write_concurrent: usize,
+    exact_write_chunks: bool,
     /// Hard upper bound for one UFS operation, including opendal's internal
     /// retries. Configured through `opendal.operation_timeout`.
     operation_timeout: Duration,
@@ -868,6 +881,8 @@ impl OpendalFileSystem {
             })?
             .to_string();
 
+        let opendal_conf = OpendalConf::from_map(&conf)
+            .map_err(|e| FsError::common(format!("Failed to parse OpenDAL config: {}", e)))?;
         let operator = match scheme {
             FsKind::SCHEME_FILE => {
                 let builder = Fs::default().root("/");
@@ -933,6 +948,7 @@ impl OpendalFileSystem {
 
             #[cfg(feature = "opendal-s3")]
             "s3" | "s3a" => {
+                opendal_conf.validate_s3_write_chunk_size()?;
                 // Every credential shape (static key, STS temporary credential, AssumeRole, or the
                 // SDK default chain) is resolved by the shared `S3Conf` plan, so a mount can carry
                 // an identity instead of a long-lived key.
@@ -1030,15 +1046,16 @@ impl OpendalFileSystem {
             }
         };
 
-        let opendal_conf = OpendalConf::from_map(&conf)
-            .map_err(|e| FsError::common(format!("Failed to parse OpenDAL config: {}", e)))?;
-
         Ok(Self {
             operator,
             scheme: scheme.to_string(),
             bucket_or_container,
             read_chunk_size: opendal_conf.read_chunk_size,
             read_concurrent: opendal_conf.read_concurrent,
+            write_chunk_size: opendal_conf.write_chunk_size,
+            write_concurrent: opendal_conf.write_concurrent,
+            exact_write_chunks: conf.contains_key(OpendalConf::WRITE_CHUNK_SIZE)
+                || conf.contains_key(OpendalConf::WRITE_CONCURRENT),
             operation_timeout: opendal_conf.operation_timeout,
             list_idle_timeout: opendal_conf.list_idle_timeout,
             commit_timeout: opendal_conf.commit_timeout,
@@ -1368,8 +1385,10 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
             object_path,
             status,
             pos: 0,
-            chunk: BytesMut::with_capacity(8 * 1024 * 1024),
-            chunk_size: 8 * 1024 * 1024,
+            chunk: BytesMut::with_capacity(self.write_chunk_size),
+            chunk_size: self.write_chunk_size,
+            write_concurrent: self.write_concurrent,
+            exact_write_chunks: self.exact_write_chunks,
             writer: None,
             operation_timeout: self.operation_timeout,
             commit_timeout: self.commit_timeout,
@@ -1379,7 +1398,7 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
 
     async fn append(&self, path: &Path) -> FsResult<OpendalWriter> {
         // Most OpenDAL backends do not support true append; large files return unsupported.
-        // For small files we return a Writer with existing content in chunk, but write_chunk uses operator.writer() which overwrites instead of appending,
+        // For small files we return a Writer with existing content in chunk, but write_chunk overwrites instead of appending,
         // so the current behavior is semantically wrong and only safe for "read existing, do not write"; real append would need read-all + concat + write in complete().
         let object_path = self.get_object_path(path)?;
         let status = self.get_file_status(path).await?;
@@ -1387,7 +1406,7 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
         match status {
             None => err_ext!(FsError::file_not_found(path.full_path())),
             Some(s) => {
-                if s.len < 8 * 1024 * 1024 {
+                if (s.len as u64) < self.write_chunk_size as u64 {
                     let chunk = self
                         .with_deadline("append-read", path.full_path(), async {
                             self.operator.read(&object_path).await.map_err(|e| {
@@ -1406,7 +1425,9 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
                         pos: s.len,
                         status: s,
                         chunk: BytesMut::from(chunk.to_vec().as_slice()),
-                        chunk_size: 8 * 1024 * 1024,
+                        chunk_size: self.write_chunk_size,
+                        write_concurrent: self.write_concurrent,
+                        exact_write_chunks: self.exact_write_chunks,
                         writer: None,
                         operation_timeout: self.operation_timeout,
                         commit_timeout: self.commit_timeout,
@@ -1766,6 +1787,9 @@ mod range_read_tests {
                     bucket_or_container: String::new(),
                     read_chunk_size: chunk_size,
                     read_concurrent: OpendalConf::DEFAULT_READ_CONCURRENT,
+                    write_chunk_size: OpendalConf::DEFAULT_WRITE_CHUNK_SIZE,
+                    write_concurrent: OpendalConf::DEFAULT_WRITE_CONCURRENT,
+                    exact_write_chunks: false,
                     operation_timeout: Duration::from_secs(30),
                     list_idle_timeout: Duration::from_secs(600),
                     commit_timeout: Duration::from_secs(600),
@@ -1868,6 +1892,9 @@ mod delete_tests {
                 bucket_or_container: String::new(),
                 read_chunk_size: OpendalConf::DEFAULT_READ_CHUNK_SIZE,
                 read_concurrent: OpendalConf::DEFAULT_READ_CONCURRENT,
+                write_chunk_size: OpendalConf::DEFAULT_WRITE_CHUNK_SIZE,
+                write_concurrent: OpendalConf::DEFAULT_WRITE_CONCURRENT,
+                exact_write_chunks: false,
                 operation_timeout: Duration::from_secs(30),
                 list_idle_timeout: Duration::from_secs(30),
                 commit_timeout: Duration::from_secs(30),
@@ -2093,6 +2120,9 @@ mod deadline_tests {
                 bucket_or_container: String::new(),
                 read_chunk_size: OpendalConf::DEFAULT_READ_CHUNK_SIZE,
                 read_concurrent: OpendalConf::DEFAULT_READ_CONCURRENT,
+                write_chunk_size: OpendalConf::DEFAULT_WRITE_CHUNK_SIZE,
+                write_concurrent: OpendalConf::DEFAULT_WRITE_CONCURRENT,
+                exact_write_chunks: false,
                 operation_timeout: Duration::from_secs(30),
                 list_idle_timeout: Duration::from_secs(30),
                 commit_timeout: Duration::from_secs(30),
