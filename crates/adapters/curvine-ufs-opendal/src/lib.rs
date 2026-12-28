@@ -37,6 +37,8 @@ use std::pin::Pin;
 use std::time::Duration;
 use tokio::time::error::Elapsed;
 
+#[cfg(all(test, feature = "opendal-s3"))]
+mod export_tests;
 #[cfg(any(feature = "opendal-oss", feature = "opendal-s3"))]
 mod http_metrics;
 mod read_metrics;
@@ -582,6 +584,7 @@ pub struct OpendalWriter {
     chunk: BytesMut,
     chunk_size: usize,
     writer: Option<opendal::Writer>,
+    publish_empty_on_complete: bool,
     /// Hard upper bound for one chunk upload or abort, including opendal's own
     /// retries.
     operation_timeout: Duration,
@@ -738,6 +741,11 @@ impl Writer for OpendalWriter {
     async fn complete(&mut self) -> FsResult<()> {
         self.flush().await?;
 
+        if std::mem::take(&mut self.publish_empty_on_complete) && self.writer.is_none() {
+            // Closing an unused S3 writer publishes a zero-byte object through the normal commit path.
+            self.write_chunk(DataSlice::Empty).await?;
+        }
+
         if self.writer.is_some() {
             // `close` uploads the last part and, for a multipart upload, sends
             // CompleteMultipartUpload, whose duration grows with the number of
@@ -769,6 +777,9 @@ impl Writer for OpendalWriter {
     }
 
     async fn cancel(&mut self) -> FsResult<()> {
+        if std::mem::take(&mut self.publish_empty_on_complete) {
+            self.chunk.clear();
+        }
         self.abort_upload().await;
         Ok(())
     }
@@ -1313,6 +1324,51 @@ impl OpendalFileSystem {
 
         Ok(metadata.map(|m| Self::read_status(path, &m)))
     }
+
+    async fn create_writer(
+        &self,
+        path: &Path,
+        overwrite: bool,
+        publish_empty_on_complete: bool,
+    ) -> FsResult<OpendalWriter> {
+        let object_path = self.get_object_path(path)?;
+
+        let exist = self.get_object_status(&object_path).await?.is_some();
+
+        if exist && !overwrite {
+            return err_ext!(FsError::file_exists(path.full_path()));
+        }
+
+        if !exist && !publish_empty_on_complete {
+            // Ordinary creates must make a new file visible before the first write.
+            self.with_deadline("create", &object_path, async {
+                self.operator
+                    .write(&object_path, opendal::Buffer::new())
+                    .await
+                    .map_err(|e| {
+                        opendal_error("Failed to create empty file", path.full_path(), e)
+                    })?;
+                Ok(())
+            })
+            .await?;
+        }
+
+        let status = Self::write_status(path);
+        Ok(OpendalWriter {
+            operator: self.operator.clone(),
+            path: path.clone(),
+            object_path,
+            status,
+            pos: 0,
+            chunk: BytesMut::with_capacity(8 * 1024 * 1024),
+            chunk_size: 8 * 1024 * 1024,
+            writer: None,
+            publish_empty_on_complete,
+            operation_timeout: self.operation_timeout,
+            commit_timeout: self.commit_timeout,
+            failed: None,
+        })
+    }
 }
 
 impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
@@ -1338,43 +1394,12 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
     /// Create a new file or open for overwrite. When overwrite is false and the path exists, returns file_exists.
     /// Empty file is written only when the path does not exist (POSIX-like); when overwrite is true we defer to the first write.
     async fn create(&self, path: &Path, overwrite: bool) -> FsResult<OpendalWriter> {
-        let object_path = self.get_object_path(path)?;
+        self.create_writer(path, overwrite, false).await
+    }
 
-        let exist = self.get_object_status(&object_path).await?.is_some();
-
-        if exist && !overwrite {
-            return err_ext!(FsError::file_exists(path.full_path()));
-        }
-
-        if !exist {
-            // If no data is written to OpenDal, no file will be created.
-            // This does not conform to POSIX semantics, so an empty file is created.
-            self.with_deadline("create", &object_path, async {
-                self.operator
-                    .write(&object_path, opendal::Buffer::new())
-                    .await
-                    .map_err(|e| {
-                        opendal_error("Failed to create empty file", path.full_path(), e)
-                    })?;
-                Ok(())
-            })
-            .await?;
-        }
-
-        let status = Self::write_status(path);
-        Ok(OpendalWriter {
-            operator: self.operator.clone(),
-            path: path.clone(),
-            object_path,
-            status,
-            pos: 0,
-            chunk: BytesMut::with_capacity(8 * 1024 * 1024),
-            chunk_size: 8 * 1024 * 1024,
-            writer: None,
-            operation_timeout: self.operation_timeout,
-            commit_timeout: self.commit_timeout,
-            failed: None,
-        })
+    async fn create_for_export(&self, path: &Path, overwrite: bool) -> FsResult<OpendalWriter> {
+        self.create_writer(path, overwrite, self.fs_kind() == FsKind::S3)
+            .await
     }
 
     async fn append(&self, path: &Path) -> FsResult<OpendalWriter> {
@@ -1408,6 +1433,7 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
                         chunk: BytesMut::from(chunk.to_vec().as_slice()),
                         chunk_size: 8 * 1024 * 1024,
                         writer: None,
+                        publish_empty_on_complete: false,
                         operation_timeout: self.operation_timeout,
                         commit_timeout: self.commit_timeout,
                         failed: None,
