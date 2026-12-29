@@ -67,6 +67,7 @@ mod s3 {
     struct Store {
         uploads: Arc<Mutex<Uploads>>,
         gate: Barrier,
+        object_len: usize,
     }
 
     impl HttpFetch for Store {
@@ -74,12 +75,13 @@ mod s3 {
             let query = req.uri().query().unwrap_or_default();
             let body = match *req.method() {
                 // Overwrite an existing object so there is no empty placeholder PUT.
-                Method::HEAD => "",
-                Method::POST if query.contains("uploads") => INITIATED,
-                Method::POST if query.contains("uploadId=") => COMPLETED,
+                Method::HEAD => Buffer::new(),
+                Method::GET => Buffer::from(vec![1; self.object_len]),
+                Method::POST if query.contains("uploads") => Buffer::from(INITIATED),
+                Method::POST if query.contains("uploadId=") => Buffer::from(COMPLETED),
                 Method::PUT if query.is_empty() => {
                     self.uploads.lock().unwrap().puts.push(req.body().len());
-                    ""
+                    Buffer::new()
                 }
                 Method::PUT => {
                     let number: usize = query
@@ -100,15 +102,21 @@ mod s3 {
                     }
                     tokio::task::yield_now().await;
                     self.uploads.lock().unwrap().in_flight -= 1;
-                    ""
+                    Buffer::new()
                 }
                 _ => panic!("unexpected request: {} {query}", req.method()),
             };
-            let stream = futures::stream::iter([Ok(Buffer::from(body))]);
+            let len = body.len();
+            let content_len = if req.method() == Method::HEAD {
+                self.object_len
+            } else {
+                len
+            };
+            let stream = futures::stream::iter([Ok(body)]);
             Ok(Response::builder()
                 .header("ETag", "etag")
-                .header("Content-Length", body.len())
-                .body(HttpBody::new(stream, Some(body.len() as u64)))
+                .header("Content-Length", content_len)
+                .body(HttpBody::new(stream, Some(len as u64)))
                 .unwrap())
         }
     }
@@ -124,11 +132,12 @@ mod s3 {
         ])
     }
 
-    async fn writer(
+    fn filesystem(
         settings: &[(&str, usize)],
         participants: usize,
-    ) -> (OpendalWriter, Arc<Mutex<Uploads>>) {
-        let path = Path::new("s3://bucket/object").unwrap();
+        object_len: usize,
+    ) -> (OpendalFileSystem, Path, Arc<Mutex<Uploads>>) {
+        let path = Path::new("s3://bucket/object.bin").unwrap();
         let mut conf = config();
         for &(key, value) in settings {
             conf.insert(key.into(), value.to_string());
@@ -140,8 +149,60 @@ mod s3 {
             .layer(HttpClientLayer::new(HttpClient::with(Store {
                 uploads: uploads.clone(),
                 gate: Barrier::new(participants),
+                object_len,
             })));
+        (fs, path, uploads)
+    }
+
+    async fn writer(
+        settings: &[(&str, usize)],
+        participants: usize,
+    ) -> (OpendalWriter, Arc<Mutex<Uploads>>) {
+        let (fs, path, uploads) = filesystem(settings, participants, 0);
         (fs.create(&path, true).await.unwrap(), uploads)
+    }
+
+    #[test]
+    fn mount_checks_write_chunk_size_limit_before_create() {
+        let key = OpendalConf::WRITE_CHUNK_SIZE;
+        let limit = 128 * MIB;
+        for uri in [
+            "s3://bucket/object",
+            "s3a://bucket/object",
+            "file:///object",
+        ] {
+            let path = Path::new(uri).unwrap();
+            let mut conf = config();
+            conf.insert(key.into(), limit.to_string());
+            OpendalFileSystem::new(&path, conf.clone()).unwrap();
+            for size in [limit + 1, usize::MAX] {
+                conf.insert(key.into(), size.to_string());
+                let err = OpendalFileSystem::new(&path, conf.clone())
+                    .err()
+                    .unwrap_or_else(|| panic!("accepted {key}={size} for {uri}"))
+                    .to_string();
+                assert!(err.contains(key) && err.contains("128 MiB"), "{err}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn append_splits_existing_data_larger_than_a_part() {
+        let (fs, path, log) = filesystem(&[(OpendalConf::WRITE_CHUNK_SIZE, 5 * MIB)], 1, 6 * MIB);
+        let mut w = fs.append(&path).await.unwrap();
+        assert_eq!(w.chunk_size(), 5 * MIB);
+        w.write(b"more").await.unwrap();
+        w.complete().await.unwrap();
+        assert_eq!(log.lock().unwrap().parts, [(1, 5 * MIB), (2, MIB + 4)]);
+    }
+
+    #[tokio::test]
+    async fn append_rejects_eight_mib_even_with_larger_parts() {
+        let (fs, path, _) = filesystem(&[(OpendalConf::WRITE_CHUNK_SIZE, 16 * MIB)], 1, 8 * MIB);
+        assert!(matches!(
+            fs.append(&path).await,
+            Err(FsError::Unsupported(_))
+        ));
     }
 
     #[test]

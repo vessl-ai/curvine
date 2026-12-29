@@ -1406,7 +1406,8 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
         match status {
             None => err_ext!(FsError::file_not_found(path.full_path())),
             Some(s) => {
-                if (s.len as u64) < self.write_chunk_size as u64 {
+                // Bound the existing data read into memory independently of upload part size.
+                if s.len < 8 * 1024 * 1024 {
                     let chunk = self
                         .with_deadline("append-read", path.full_path(), async {
                             self.operator.read(&object_path).await.map_err(|e| {

@@ -201,8 +201,8 @@ pub struct OpendalConf {
     /// Number of concurrent Range requests issued for sequential reads.
     /// Configured by [`Self::READ_CONCURRENT`].
     pub read_concurrent: usize,
-    /// Write buffer size in bytes. With neither `opendal.write_chunk_size` nor
-    /// `opendal.write_concurrent` set, streaming writes use the backend's minimum
+    /// Write buffer size in bytes, up to 128 MiB. With neither `opendal.write_chunk_size`
+    /// nor `opendal.write_concurrent` set, streaming writes use the backend's minimum
     /// part size (5 MiB on S3). Setting either option makes streaming writes use
     /// this buffer size for full parts.
     pub write_chunk_size: usize,
@@ -686,6 +686,10 @@ impl OpendalConf {
             map.get_positive_usize_or(Self::READ_CONCURRENT, Self::DEFAULT_READ_CONCURRENT)?;
         let write_chunk_size =
             map.get_positive_usize_or(Self::WRITE_CHUNK_SIZE, Self::DEFAULT_WRITE_CHUNK_SIZE)?;
+        // A writer reserves the whole buffer at creation, before receiving any data.
+        if write_chunk_size > 128 * 1024 * 1024 {
+            return err_box!("{} must be at most 128 MiB", Self::WRITE_CHUNK_SIZE);
+        }
         let write_concurrent =
             map.get_positive_usize_or(Self::WRITE_CONCURRENT, Self::DEFAULT_WRITE_CONCURRENT)?;
 
@@ -1391,6 +1395,19 @@ mod opendal_conf_tests {
         let conf = OpendalConf::from_map(&props).unwrap();
         assert_eq!(conf.write_chunk_size, 1024);
         assert_eq!(conf.write_concurrent, 4);
+    }
+
+    #[test]
+    fn write_chunk_size_limit_is_inclusive() {
+        let key = OpendalConf::WRITE_CHUNK_SIZE;
+        let limit = 128 * 1024 * 1024;
+        let parse =
+            |size: usize| OpendalConf::from_map(&HashMap::from([(key.into(), size.to_string())]));
+        assert_eq!(parse(limit).unwrap().write_chunk_size, limit);
+        for size in [limit + 1, usize::MAX] {
+            let err = parse(size).unwrap_err().to_string();
+            assert!(err.contains(key) && err.contains("128 MiB"), "{err}");
+        }
     }
 
     #[test]
