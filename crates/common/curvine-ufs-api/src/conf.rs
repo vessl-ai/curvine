@@ -82,6 +82,15 @@ impl ConfMap {
             Ok(default)
         }
     }
+
+    fn get_positive_usize_or(&self, key: &str, default: usize) -> CommonResult<usize> {
+        let value = usize::try_from(self.get_u64_or(key, default as u64)?)
+            .map_err(|_| curvine_core_error::CommonError::from(format!("{} is too large", key)))?;
+        if value == 0 {
+            return err_box!("{} must be greater than 0", key);
+        }
+        Ok(value)
+    }
 }
 
 /// Where the S3 credential comes from.
@@ -192,6 +201,13 @@ pub struct OpendalConf {
     /// Number of concurrent Range requests issued for sequential reads.
     /// Configured by [`Self::READ_CONCURRENT`].
     pub read_concurrent: usize,
+    /// Write buffer size in bytes, up to 128 MiB. With neither `opendal.write_chunk_size`
+    /// nor `opendal.write_concurrent` set, streaming writes use the backend's minimum
+    /// part size (5 MiB on S3). Setting either option makes streaming writes use
+    /// this buffer size for full parts.
+    pub write_chunk_size: usize,
+    /// Maximum concurrent part uploads per writer.
+    pub write_concurrent: usize,
     /// Hard upper bound for a single UFS operation as seen by Curvine.
     ///
     /// The per-attempt limits (`connect_timeout`, `read_timeout`) and
@@ -328,8 +344,7 @@ impl S3Conf {
     pub fn validate(properties: &HashMap<String, String>) -> CommonResult<()> {
         let conf = Self::with_map(properties.clone())?;
         Self::uses_list_objects_v1(&conf.properties)?;
-        OpendalConf::from_map(&conf.properties)?;
-        Ok(())
+        OpendalConf::from_map(&conf.properties)?.validate_s3_write_chunk_size()
     }
 
     /// Convert the S3 property names used by older clients into the mount schema.
@@ -610,6 +625,9 @@ impl OpendalConf {
     pub const RETRY_MAX_DELAY_MS: &'static str = "opendal.retry_max_delay_ms";
     pub const READ_CHUNK_SIZE: &'static str = "opendal.read_chunk_size";
     pub const READ_CONCURRENT: &'static str = "opendal.read_concurrent";
+    /// See [`Self::write_chunk_size`] for the streaming write default.
+    pub const WRITE_CHUNK_SIZE: &'static str = "opendal.write_chunk_size";
+    pub const WRITE_CONCURRENT: &'static str = "opendal.write_concurrent";
     pub const OPERATION_TIMEOUT: &'static str = "opendal.operation_timeout";
     /// How long a directory listing may go without producing a single entry.
     /// A listing is a stream of pages, so its total duration legitimately grows
@@ -625,9 +643,12 @@ impl OpendalConf {
     pub const DEFAULT_RETRY_MAX_DELAY_MS: u64 = 10000; // 10 seconds
     pub const DEFAULT_READ_CHUNK_SIZE: usize = 1024 * 1024; // 1 MiB
     pub const DEFAULT_READ_CONCURRENT: usize = 4; // 4 parallel range requests per object
-                                                  // 30s keeps a foreground metadata call (HEAD/stat) inside a 60s response
-                                                  // budget even after the retry loop, and still allows ~2.2 Mbps for one 8 MiB
-                                                  // write chunk. Mounts on very slow links can raise it per mount.
+    pub const DEFAULT_WRITE_CHUNK_SIZE: usize = 8 * 1024 * 1024; // 8 MiB
+    pub const DEFAULT_WRITE_CONCURRENT: usize = 1;
+
+    // 30s keeps a foreground metadata call (HEAD/stat) inside a 60s response
+    // budget even after the retry loop, and still allows ~2.2 Mbps for one 8 MiB
+    // write chunk. Mounts on very slow links can raise it per mount.
     pub const DEFAULT_OPERATION_TIMEOUT: &'static str = "30s";
     // Longer than one page fetch: every page is already bounded by
     // `opendal.operation_timeout`, and this catches the listing that keeps
@@ -659,24 +680,18 @@ impl OpendalConf {
         let retry_max_delay_ms =
             map.get_u64_or(Self::RETRY_MAX_DELAY_MS, Self::DEFAULT_RETRY_MAX_DELAY_MS)?;
 
-        let read_chunk_size = usize::try_from(
-            map.get_u64_or(Self::READ_CHUNK_SIZE, Self::DEFAULT_READ_CHUNK_SIZE as u64)?,
-        )
-        .map_err(|_| {
-            curvine_core_error::CommonError::from(format!("{} is too large", Self::READ_CHUNK_SIZE))
-        })?;
-        if read_chunk_size == 0 {
-            return err_box!("{} must be greater than 0", Self::READ_CHUNK_SIZE);
+        let read_chunk_size =
+            map.get_positive_usize_or(Self::READ_CHUNK_SIZE, Self::DEFAULT_READ_CHUNK_SIZE)?;
+        let read_concurrent =
+            map.get_positive_usize_or(Self::READ_CONCURRENT, Self::DEFAULT_READ_CONCURRENT)?;
+        let write_chunk_size =
+            map.get_positive_usize_or(Self::WRITE_CHUNK_SIZE, Self::DEFAULT_WRITE_CHUNK_SIZE)?;
+        // A writer reserves the whole buffer at creation, before receiving any data.
+        if write_chunk_size > 128 * 1024 * 1024 {
+            return err_box!("{} must be at most 128 MiB", Self::WRITE_CHUNK_SIZE);
         }
-        let read_concurrent = usize::try_from(
-            map.get_u64_or(Self::READ_CONCURRENT, Self::DEFAULT_READ_CONCURRENT as u64)?,
-        )
-        .map_err(|_| {
-            curvine_core_error::CommonError::from(format!("{} is too large", Self::READ_CONCURRENT))
-        })?;
-        if read_concurrent == 0 {
-            return err_box!("{} must be greater than 0", Self::READ_CONCURRENT);
-        }
+        let write_concurrent =
+            map.get_positive_usize_or(Self::WRITE_CONCURRENT, Self::DEFAULT_WRITE_CONCURRENT)?;
 
         let operation_timeout_str = map
             .get_string(Self::OPERATION_TIMEOUT)
@@ -710,10 +725,19 @@ impl OpendalConf {
             retry_max_delay_ms,
             read_chunk_size,
             read_concurrent,
+            write_chunk_size,
+            write_concurrent,
             operation_timeout,
             list_idle_timeout,
             commit_timeout,
         })
+    }
+
+    pub fn validate_s3_write_chunk_size(&self) -> CommonResult<()> {
+        if self.write_chunk_size < 5 * 1024 * 1024 {
+            return err_box!("{} must be at least 5 MiB for S3", Self::WRITE_CHUNK_SIZE);
+        }
+        Ok(())
     }
 
     pub fn total_timeout_ms(&self) -> u64 {
@@ -1298,6 +1322,8 @@ mod opendal_conf_tests {
         assert_eq!(conf.read_concurrent, OpendalConf::DEFAULT_READ_CONCURRENT);
         assert_eq!(conf.read_chunk_size, 1024 * 1024);
         assert_eq!(conf.read_concurrent, 4);
+        assert_eq!(conf.write_chunk_size, 8 * 1024 * 1024);
+        assert_eq!(conf.write_concurrent, 1);
         assert_eq!(
             conf.operation_timeout,
             DurationUnit::from_str(OpendalConf::DEFAULT_OPERATION_TIMEOUT)
@@ -1361,6 +1387,41 @@ mod opendal_conf_tests {
     }
 
     #[test]
+    fn write_tuning_accepts_small_chunks_outside_s3() {
+        let props = HashMap::from([
+            ("opendal.write_chunk_size".into(), "1024".into()),
+            ("opendal.write_concurrent".into(), "4".into()),
+        ]);
+        let conf = OpendalConf::from_map(&props).unwrap();
+        assert_eq!(conf.write_chunk_size, 1024);
+        assert_eq!(conf.write_concurrent, 4);
+    }
+
+    #[test]
+    fn write_chunk_size_limit_is_inclusive() {
+        let key = OpendalConf::WRITE_CHUNK_SIZE;
+        let limit = 128 * 1024 * 1024;
+        let parse =
+            |size: usize| OpendalConf::from_map(&HashMap::from([(key.into(), size.to_string())]));
+        assert_eq!(parse(limit).unwrap().write_chunk_size, limit);
+        for size in [limit + 1, usize::MAX] {
+            let err = parse(size).unwrap_err().to_string();
+            assert!(err.contains(key) && err.contains("128 MiB"), "{err}");
+        }
+    }
+
+    #[test]
+    fn write_tuning_rejects_zero_invalid_and_overflowing_values() {
+        for key in [OpendalConf::WRITE_CHUNK_SIZE, OpendalConf::WRITE_CONCURRENT] {
+            for value in ["0", "invalid", "18446744073709551616"] {
+                let props = HashMap::from([(key.to_string(), value.to_string())]);
+                let err = OpendalConf::from_map(&props).unwrap_err();
+                assert!(err.to_string().contains(key), "{err}");
+            }
+        }
+    }
+
+    #[test]
     fn read_tuning_rejects_zero_and_invalid_values() {
         for (key, value) in [
             (OpendalConf::READ_CHUNK_SIZE, "0"),
@@ -1379,7 +1440,7 @@ mod opendal_conf_tests {
 
 #[cfg(test)]
 mod s3_conf_tests {
-    use super::{S3Conf, S3CredentialKind};
+    use super::{OpendalConf, S3Conf, S3CredentialKind};
     use std::collections::HashMap;
 
     fn with(entries: &[(&str, &str)]) -> HashMap<String, String> {
@@ -1394,6 +1455,18 @@ mod s3_conf_tests {
             properties.insert((*key).to_string(), (*value).to_string());
         }
         properties
+    }
+
+    #[test]
+    fn validates_minimum_write_chunk_size() {
+        let mut properties = with(&[(S3Conf::CRED_TYPE, "auto")]);
+        let min = 5 * 1024 * 1024;
+        let key = OpendalConf::WRITE_CHUNK_SIZE;
+        properties.insert(key.into(), (min - 1).to_string());
+        let err = S3Conf::validate(&properties).unwrap_err().to_string();
+        assert!(err.contains(key) && err.contains("5 MiB"), "{err}");
+        properties.insert(key.into(), min.to_string());
+        S3Conf::validate(&properties).unwrap();
     }
 
     #[test]
