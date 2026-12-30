@@ -155,7 +155,6 @@ impl WalkSource for FakeTree {
         Ok(serde_json::to_string(&TransferSourcePlan {
             source: source.clone(),
             blocks: None,
-            journal_replay: false,
         })
         .unwrap())
     }

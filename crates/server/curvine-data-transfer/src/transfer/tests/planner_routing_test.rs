@@ -121,13 +121,10 @@ fn payload_test_planner() -> TransferPlanner {
 }
 
 #[test]
-fn dispatch_recovers_journal_origin_for_legacy_export_plans() {
+fn dispatch_does_not_rewrite_stored_plans_based_on_submitter() {
     let planner = payload_test_planner();
     let worker = WorkerInfo::default();
-    for (submitter, expected) in [
-        (curvine_model::JOURNAL_EXPORT_SUBMITTER, true),
-        ("manual", false),
-    ] {
+    for submitter in [curvine_model::JOURNAL_EXPORT_SUBMITTER, "manual"] {
         let mut job = job(TransferKind::Export);
         std::mem::swap(&mut job.source_path, &mut job.target_path);
         job.submitter = submitter.into();
@@ -138,7 +135,7 @@ fn dispatch_recovers_journal_origin_for_legacy_export_plans() {
         })
         .unwrap();
         let mut task = task(&job);
-        task.source_read_plan_json = r#"{"blocks":null}"#.into();
+        task.source_read_plan_json = r#"{"blocks":null,"journal_replay":true}"#.into();
         let request = planner.prepare_task_payload(&job).unwrap()(&TaskDispatchContext {
             task: &task,
             worker: &worker,
@@ -150,10 +147,11 @@ fn dispatch_recovers_journal_origin_for_legacy_export_plans() {
         let payload: TransferTaskInfo = SerdeUtils::deserialize(&request.task_command).unwrap();
         let plan: TransferSourcePlan =
             serde_json::from_str(&payload.source_read_plan_json).unwrap();
-        assert_eq!(
-            serde_json::to_value(plan).unwrap()["journal_replay"],
-            expected
-        );
+        assert_eq!(payload.source_read_plan_json, task.source_read_plan_json);
+        assert!(serde_json::to_value(plan)
+            .unwrap()
+            .get("journal_replay")
+            .is_none());
     }
 }
 
@@ -198,7 +196,6 @@ fn golden_bytes() {
         task.source_read_plan_json = serde_json::to_string(&TransferSourcePlan {
             source: source_meta.clone(),
             blocks: None,
-            journal_replay: false,
         })
         .unwrap();
         let dispatch = TaskDispatchContext {

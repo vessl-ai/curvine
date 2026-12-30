@@ -24,7 +24,9 @@ use curvine_core_error::{err_box, CommonResult};
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_fs_api::{FileSystem, Path};
-use curvine_model::{TransferCommand, TransferKind, TransferState, SOURCE_NOT_FOUND_MARKER};
+use curvine_model::{
+    TransferCommand, TransferKind, TransferState, SOURCE_NOT_FOUND_MARKER, SOURCE_OPEN_EMPTY_MARKER,
+};
 use curvine_raft::proto::raft::{AppliedIndex, FsmState};
 use curvine_raft::raft::storage::{LogStorage, RocksLogStorage};
 use curvine_runtime::common::DurationUnit;
@@ -1074,8 +1076,7 @@ impl UfsLoader {
         Ok(command)
     }
 
-    /// Polls the export until it is terminal. Returns `Ok` on `Completed` and on
-    /// a source that disappeared between apply and replay.
+    /// Replay can advance past a vanished source or an empty rewrite awaiting its own close.
     async fn wait_export(&self, job: &ExportJob) -> FsResult<()> {
         let mut state = job.state;
         let mut message = String::new();
@@ -1107,6 +1108,10 @@ impl UfsLoader {
             match state {
                 TransferState::Completed => return Ok(()),
                 TransferState::Failed => {
+                    // A later close or writer release exports the rewrite.
+                    if message.starts_with(SOURCE_OPEN_EMPTY_MARKER) {
+                        return Ok(());
+                    }
                     // A vanished source is the replay's expected no-op: the file
                     // was deleted (or renamed) after the entry was applied, so
                     // there is nothing left to copy back. The load-job runner

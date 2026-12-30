@@ -23,8 +23,8 @@ use curvine_fs_api::{FileSystem, FsKind, Path, Reader, UfsReadSource, Writer};
 use curvine_model::{transfer_failure_is_retryable, transfer_failure_message};
 use curvine_model::{
     CreateFileOpts, CreateFileOptsBuilder, FileAllocOpts, FileStatus, SetAttrOpts,
-    SetAttrOptsBuilder, TtlAction, WorkerTaskProgress, WorkerTaskState, TRANSFER_TEMP_PATH_MARKER,
-    TRANSFER_TEMP_XATTR,
+    SetAttrOptsBuilder, TtlAction, WorkerTaskProgress, WorkerTaskState, SOURCE_OPEN_EMPTY_MARKER,
+    TRANSFER_TEMP_PATH_MARKER, TRANSFER_TEMP_XATTR,
 };
 use curvine_runtime::common::{LocalTime, TimeSpent};
 use curvine_runtime::runtime::{JoinHandle, RpcRuntime};
@@ -273,20 +273,17 @@ impl TransferTaskRunner {
         let commit_mode = self.commit_mode(&target_path);
         let mut export_reader = None;
         if source_path.is_cv() && FsKind::from_scheme_opt(target_path.scheme()) == FsKind::S3 {
-            let (mut reader, journal_replay) = self.open_unified(&source_path).await?;
+            let mut reader = self.open_unified(&source_path).await?;
             if reader.is_empty() && !reader.status().is_complete() {
                 reader.complete().await?;
-                // Only replay can rely on another journal entry when the writer closes.
-                if !journal_replay {
-                    return Err(FsError::invalid_argument(format!(
-                        "Source {} is still open and empty; close the file and retry the export",
-                        source_path.full_path()
-                    )));
-                }
-                let progress = self.task.update_progress(0, 0, true);
                 if self.task.is_cancel() {
                     return self.finish_canceled().await;
                 }
+                // Report the marker before any path so it survives job summary truncation.
+                let progress = self.task.set_failed(format!(
+                    "{SOURCE_OPEN_EMPTY_MARKER} close the file and retry the export: {}",
+                    source_path.full_path()
+                ));
                 if self.task.info.transfer_report.is_some() {
                     self.report_progress(progress).await?;
                 }
@@ -516,7 +513,7 @@ impl TransferTaskRunner {
         // Reuse the exact snapshot checked before preparing the S3 commit.
         let mut reader = match export_reader {
             Some(reader) => reader,
-            None => self.open_unified(&source_path).await?.0,
+            None => self.open_unified(&source_path).await?,
         };
         if !source_path.is_cv() && target_path.is_cv() {
             reader = reader.with_ufs_source(UfsReadSource::Backfill);
@@ -880,9 +877,9 @@ impl TransferTaskRunner {
         attr_builder.build()
     }
 
-    async fn open_unified(&self, path: &Path) -> FsResult<(UnifiedReader, bool)> {
+    async fn open_unified(&self, path: &Path) -> FsResult<UnifiedReader> {
         if !path.is_cv() {
-            return Ok((self.get_ufs()?.open(path).await?, false));
+            return self.get_ufs()?.open(path).await;
         }
         let plan: curvine_model::TransferSourcePlan =
             if self.task.info.source_read_plan_json.is_empty() {
@@ -901,7 +898,7 @@ impl TransferTaskRunner {
             Some(blocks) => FsReader::new(path.clone(), self.fs.fs_context(), blocks)?,
             None => self.fs.open(path).await?,
         };
-        Ok((UnifiedReader::Cv(reader), plan.journal_replay))
+        Ok(UnifiedReader::Cv(reader))
     }
 
     async fn create_unified(&self, path: &Path) -> FsResult<UnifiedWriter> {
@@ -2285,12 +2282,12 @@ mod tests {
     }
 
     #[test]
-    fn only_journal_replay_skips_an_open_empty_s3_source() {
-        use curvine_model::{FileBlocks, WorkerTaskState, WriteType};
+    fn open_empty_s3_source_fails_even_with_a_legacy_replay_flag() {
+        use curvine_model::{FileBlocks, WorkerTaskState, WriteType, SOURCE_OPEN_EMPTY_MARKER};
 
         let dir = Scratch::new("open-export");
         for mode in [WriteType::FsMode, WriteType::CacheMode] {
-            for replay in [None, Some(false), Some(true)] {
+            for replay in [Some(true), Some(false), None] {
                 let mut info = task_info(&dir, "/source", "s3://bucket/key", 1, true);
                 info.job.mount_info.write_type = mode;
                 info.job.mount_info.ufs_path = "unsupported://bucket/".into();
@@ -2303,38 +2300,32 @@ mod tests {
                 let execution = rt.block_on(runner.run());
                 let progress = execution.terminal_report.unwrap().progress;
                 assert_eq!((progress.loaded_size, progress.total_size), (0, 0));
-                if replay == Some(true) {
-                    assert!(matches!(execution.outcome, TaskOutcome::Completed));
-                    assert_eq!(progress.state, WorkerTaskState::Completed);
-                } else {
-                    assert!(
-                        matches!(
-                            execution.outcome,
-                            TaskOutcome::Failed {
-                                retryable: false,
-                                ..
-                            }
-                        ),
-                        "{mode:?} {replay:?}: {:?}",
-                        execution.outcome
-                    );
-                    assert_eq!(progress.state, WorkerTaskState::Failed);
-                    assert!(
-                        progress.message.contains("close") && progress.message.contains("retry"),
-                        "{}",
-                        progress.message
-                    );
-                }
+                assert!(
+                    matches!(
+                        execution.outcome,
+                        TaskOutcome::Failed {
+                            retryable: false,
+                            ..
+                        }
+                    ),
+                    "{mode:?} {replay:?}: {:?}",
+                    execution.outcome
+                );
+                assert_eq!(progress.state, WorkerTaskState::Failed);
+                assert!(progress.message.starts_with(SOURCE_OPEN_EMPTY_MARKER));
+                assert!(progress.message.contains("close") && progress.message.contains("retry"));
             }
         }
     }
 
     #[test]
-    fn only_incomplete_empty_s3_exports_finish_without_touching_the_target() {
-        use curvine_model::{FileBlocks, TransferSourcePlan, WorkerTaskState};
+    fn only_incomplete_empty_s3_exports_report_the_open_empty_marker() {
+        use curvine_model::{
+            FileBlocks, TransferSourcePlan, WorkerTaskState, SOURCE_OPEN_EMPTY_MARKER,
+        };
 
         let dir = Scratch::new("incomplete-export");
-        for (scheme, len, is_complete, skip) in [
+        for (scheme, len, is_complete, marked) in [
             ("s3", 0, false, true),
             ("s3a", 0, false, true),
             ("s3", 0, true, false),
@@ -2360,23 +2351,19 @@ mod tests {
             info.source_read_plan_json = serde_json::to_string(&TransferSourcePlan {
                 source: info.source_meta.clone(),
                 blocks: Some(FileBlocks::new(status, vec![])),
-                journal_replay: true,
             })
             .unwrap();
 
             let (runner, rt) = test_runner(info);
             let execution = rt.block_on(runner.run());
+            let progress = execution.terminal_report.unwrap().progress;
+            assert_eq!(progress.state, WorkerTaskState::Failed);
             assert_eq!(
-                matches!(execution.outcome, TaskOutcome::Completed),
-                skip,
-                "{target} len={len} complete={is_complete}: {:?}",
-                execution.outcome
+                progress.message.starts_with(SOURCE_OPEN_EMPTY_MARKER),
+                marked,
+                "{target} len={len} complete={is_complete}: {}",
+                progress.message
             );
-            if skip {
-                let progress = execution.terminal_report.unwrap().progress;
-                assert_eq!(progress.state, WorkerTaskState::Completed);
-                assert_eq!((progress.loaded_size, progress.total_size), (0, 0));
-            }
         }
     }
 
