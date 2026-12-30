@@ -20,11 +20,11 @@ use curvine_client_core::file::{CurvineFileSystem, FsReader};
 use curvine_core_error::err_box;
 use curvine_error::{FsError, FsResult};
 use curvine_fs_api::{FileSystem, FsKind, Path, Reader, UfsReadSource, Writer};
-use curvine_model::transfer_failure_message;
+use curvine_model::{transfer_failure_is_retryable, transfer_failure_message};
 use curvine_model::{
     CreateFileOpts, CreateFileOptsBuilder, FileAllocOpts, FileStatus, SetAttrOpts,
-    SetAttrOptsBuilder, TtlAction, WorkerTaskProgress, WorkerTaskState, TRANSFER_TEMP_PATH_MARKER,
-    TRANSFER_TEMP_XATTR,
+    SetAttrOptsBuilder, TtlAction, WorkerTaskProgress, WorkerTaskState, SOURCE_OPEN_EMPTY_MARKER,
+    TRANSFER_TEMP_PATH_MARKER, TRANSFER_TEMP_XATTR,
 };
 use curvine_runtime::common::{LocalTime, TimeSpent};
 use curvine_runtime::runtime::{JoinHandle, RpcRuntime};
@@ -150,7 +150,8 @@ impl TransferTaskRunner {
                     WorkerTaskState::Failed => {
                         let progress = self.task.progress();
                         TaskOutcome::Failed {
-                            retryable: progress.loaded_size > 0,
+                            retryable: progress.loaded_size > 0
+                                && transfer_failure_is_retryable(&progress.message),
                             message: progress.message,
                         }
                     }
@@ -208,7 +209,7 @@ impl TransferTaskRunner {
                     };
                     TaskExecution {
                         outcome: TaskOutcome::Failed {
-                            retryable: loaded_size > 0,
+                            retryable: loaded_size > 0 && transfer_failure_is_retryable(&message),
                             message,
                         },
                         remove_task,
@@ -270,6 +271,27 @@ impl TransferTaskRunner {
         }
 
         let commit_mode = self.commit_mode(&target_path);
+        let mut export_reader = None;
+        if source_path.is_cv() && FsKind::from_scheme_opt(target_path.scheme()) == FsKind::S3 {
+            let mut reader = self.open_unified(&source_path).await?;
+            if reader.is_empty() && !reader.status().is_complete() {
+                reader.complete().await?;
+                if self.task.is_cancel() {
+                    return self.finish_canceled().await;
+                }
+                // Report the marker before any path so it survives job summary truncation.
+                let progress = self.task.set_failed(format!(
+                    "{SOURCE_OPEN_EMPTY_MARKER} close the file and retry the export: {}",
+                    source_path.full_path()
+                ));
+                if self.task.info.transfer_report.is_some() {
+                    self.report_progress(progress).await?;
+                }
+                return Ok(true);
+            }
+            export_reader = Some(reader);
+        }
+
         if commit_mode == CommitMode::DirectWrite {
             // The upload is the commit, so a published object has no rename left
             // to make it idempotent: recognise it here and mark the source
@@ -277,13 +299,16 @@ impl TransferTaskRunner {
             if let Some((committed_len, ufs_mtime)) =
                 self.prepare_direct_commit(&target_path).await?
             {
+                if let Some(mut reader) = export_reader {
+                    reader.complete().await?;
+                }
                 return self
                     .finish_already_committed(&source_path, committed_len, ufs_mtime)
                     .await;
             }
         }
 
-        let mut stream = self.create_stream(commit_mode).await?;
+        let mut stream = self.create_stream(commit_mode, export_reader).await?;
         if self.task.is_cancel() {
             info!("transfer task canceled: {}", self.log_context());
             return self.cancel_stream(&mut stream).await;
@@ -472,7 +497,11 @@ impl TransferTaskRunner {
         }
     }
 
-    async fn create_stream(&self, commit_mode: CommitMode) -> FsResult<CopyStream> {
+    async fn create_stream(
+        &self,
+        commit_mode: CommitMode,
+        export_reader: Option<UnifiedReader>,
+    ) -> FsResult<CopyStream> {
         let source_path = Path::from_str(&self.task.info.source_path)?;
         let target_path = Path::from_str(&self.task.info.target_path)?;
         let temp_path = match commit_mode {
@@ -481,8 +510,11 @@ impl TransferTaskRunner {
         };
         let write_path = temp_path.clone().unwrap_or_else(|| target_path.clone());
 
-        // Create reader (automatically selects filesystem based on scheme)
-        let mut reader = self.open_unified(&source_path).await?;
+        // Reuse the exact snapshot checked before preparing the S3 commit.
+        let mut reader = match export_reader {
+            Some(reader) => reader,
+            None => self.open_unified(&source_path).await?,
+        };
         if !source_path.is_cv() && target_path.is_cv() {
             reader = reader.with_ufs_source(UfsReadSource::Backfill);
         }
@@ -525,7 +557,9 @@ impl TransferTaskRunner {
             .await?
         {
             CommitTarget::RenameTemp => {
-                self.mark_ufs_commit_source(target_path).await?;
+                if overwrite || FsKind::from_scheme_opt(target_path.scheme()) != FsKind::S3 {
+                    self.mark_ufs_commit_source(target_path).await?;
+                }
                 Ok(None)
             }
             CommitTarget::AlreadyCommitted => {
@@ -706,7 +740,9 @@ impl TransferTaskRunner {
         source_status: FileStatus,
         target_path: &Path,
     ) -> bool {
-        target_status.len == source_status.len
+        // A pre-upload marker and matching length cannot identify the winner of a conditional PUT.
+        FsKind::from_scheme_opt(target_path.scheme()) != FsKind::S3
+            && target_status.len == source_status.len
             && self.has_transfer_commit_marker(&source_status, Some(target_path))
     }
 
@@ -842,32 +878,27 @@ impl TransferTaskRunner {
     }
 
     async fn open_unified(&self, path: &Path) -> FsResult<UnifiedReader> {
-        if path.is_cv() {
-            let reader = if self.task.info.source_read_plan_json.is_empty() {
-                self.fs.open(path).await?
-            } else {
-                let plan: curvine_model::TransferSourcePlan =
-                    serde_json::from_str(&self.task.info.source_read_plan_json).map_err(|err| {
-                        FsError::common(format!(
-                            "Invalid CV source read plan for task {} path {}: {}",
-                            self.task.info.task_id,
-                            path.full_path(),
-                            err
-                        ))
-                    })?;
-                match plan.blocks {
-                    Some(file_blocks) => {
-                        FsReader::new(path.clone(), self.fs.fs_context(), file_blocks)?
-                    }
-                    None => self.fs.open(path).await?,
-                }
-            };
-            Ok(UnifiedReader::Cv(reader))
-        } else {
-            // UFS path
-            let ufs = self.get_ufs()?;
-            ufs.open(path).await
+        if !path.is_cv() {
+            return self.get_ufs()?.open(path).await;
         }
+        let plan: curvine_model::TransferSourcePlan =
+            if self.task.info.source_read_plan_json.is_empty() {
+                Default::default()
+            } else {
+                serde_json::from_str(&self.task.info.source_read_plan_json).map_err(|err| {
+                    FsError::common(format!(
+                        "Invalid CV source read plan for task {} path {}: {}",
+                        self.task.info.task_id,
+                        path.full_path(),
+                        err
+                    ))
+                })?
+            };
+        let reader = match plan.blocks {
+            Some(blocks) => FsReader::new(path.clone(), self.fs.fs_context(), blocks)?,
+            None => self.fs.open(path).await?,
+        };
+        Ok(UnifiedReader::Cv(reader))
     }
 
     async fn create_unified(&self, path: &Path) -> FsResult<UnifiedWriter> {
@@ -881,12 +912,15 @@ impl TransferTaskRunner {
             let ufs = self.get_ufs()?;
             let overwrite = self.task.info.job.overwrite.unwrap_or(false);
 
-            // The overwrite=false check is owned by the adapter's create().
+            // The overwrite=false check is owned by the adapter's create_for_export().
             // No caller-side exists() pre-check here: it would duplicate the
             // adapter's metadata round trip on every exported object.
-            match ufs.create(path, overwrite).await {
+            match ufs.create_for_export(path, overwrite).await {
                 Ok(writer) => Ok(writer),
-                Err(FsError::FileAlreadyExists(_)) if !overwrite => {
+                Err(e @ FsError::FileAlreadyExists(_)) if !overwrite => {
+                    if ufs.fs_kind() == FsKind::S3 {
+                        return Err(e);
+                    }
                     warn!(
                         "transfer task rejected because target exists and overwrite=false: {}",
                         self.log_context()
@@ -895,7 +929,7 @@ impl TransferTaskRunner {
                 }
                 Err(FsError::FileNotFound(_)) => {
                     ensure_ufs_parent(&ufs, path).await?;
-                    ufs.create(path, overwrite).await
+                    ufs.create_for_export(path, overwrite).await
                 }
                 Err(e) => Err(e),
             }
@@ -2228,6 +2262,112 @@ mod tests {
     }
 
     #[test]
+    fn s3_retry_cannot_claim_a_competing_object_from_length_and_a_source_marker() {
+        let dir = Scratch::new("conditional-export");
+        let target = Path::from_str("s3://bucket/key").unwrap();
+        let mut info = task_info(&dir, "/source", target.full_path(), 1, true);
+        info.job.overwrite = Some(false);
+        let (runner, _rt) = test_runner(info);
+        let source = FileStatus {
+            len: 4,
+            x_attr: runner.cv_commit_attr_opts(7, true).add_x_attr,
+            ..Default::default()
+        };
+        assert!(runner.has_transfer_commit_marker(&source, Some(&target)));
+        let competing = FileStatus {
+            len: 4,
+            ..Default::default()
+        };
+        assert!(!runner.is_committed_ufs_output(&competing, source, &target));
+    }
+
+    #[test]
+    fn open_empty_s3_source_fails_even_with_a_legacy_replay_flag() {
+        use curvine_model::{FileBlocks, WorkerTaskState, WriteType, SOURCE_OPEN_EMPTY_MARKER};
+
+        let dir = Scratch::new("open-export");
+        for mode in [WriteType::FsMode, WriteType::CacheMode] {
+            for replay in [Some(true), Some(false), None] {
+                let mut info = task_info(&dir, "/source", "s3://bucket/key", 1, true);
+                info.job.mount_info.write_type = mode;
+                info.job.mount_info.ufs_path = "unsupported://bucket/".into();
+                let mut plan = serde_json::json!({"blocks": FileBlocks::default()});
+                if let Some(replay) = replay {
+                    plan["journal_replay"] = replay.into();
+                }
+                info.source_read_plan_json = plan.to_string();
+                let (runner, rt) = test_runner(info);
+                let execution = rt.block_on(runner.run());
+                let progress = execution.terminal_report.unwrap().progress;
+                assert_eq!((progress.loaded_size, progress.total_size), (0, 0));
+                assert!(
+                    matches!(
+                        execution.outcome,
+                        TaskOutcome::Failed {
+                            retryable: false,
+                            ..
+                        }
+                    ),
+                    "{mode:?} {replay:?}: {:?}",
+                    execution.outcome
+                );
+                assert_eq!(progress.state, WorkerTaskState::Failed);
+                assert!(progress.message.starts_with(SOURCE_OPEN_EMPTY_MARKER));
+                assert!(progress.message.contains("close") && progress.message.contains("retry"));
+            }
+        }
+    }
+
+    #[test]
+    fn only_incomplete_empty_s3_exports_report_the_open_empty_marker() {
+        use curvine_model::{
+            FileBlocks, TransferSourcePlan, WorkerTaskState, SOURCE_OPEN_EMPTY_MARKER,
+        };
+
+        let dir = Scratch::new("incomplete-export");
+        for (scheme, len, is_complete, marked) in [
+            ("s3", 0, false, true),
+            ("s3a", 0, false, true),
+            ("s3", 0, true, false),
+            ("s3", 1, false, false),
+            ("oss", 0, false, false),
+        ] {
+            let target = format!("{scheme}://bucket/key");
+            let mut info = task_info(&dir, "/source", &target, 1, true);
+            // An unusable mount makes any attempt to access the target fail.
+            info.job.mount_info.ufs_path = "unsupported://bucket/".into();
+            // The file was reopened between the planner's stat and its block lookup.
+            info.source_meta = FileStatus {
+                len: 4,
+                is_complete: true,
+                block_size: MB,
+                ..Default::default()
+            };
+            let status = FileStatus {
+                len,
+                is_complete,
+                ..info.source_meta.clone()
+            };
+            info.source_read_plan_json = serde_json::to_string(&TransferSourcePlan {
+                source: info.source_meta.clone(),
+                blocks: Some(FileBlocks::new(status, vec![])),
+            })
+            .unwrap();
+
+            let (runner, rt) = test_runner(info);
+            let execution = rt.block_on(runner.run());
+            let progress = execution.terminal_report.unwrap().progress;
+            assert_eq!(progress.state, WorkerTaskState::Failed);
+            assert_eq!(
+                progress.message.starts_with(SOURCE_OPEN_EMPTY_MARKER),
+                marked,
+                "{target} len={len} complete={is_complete}: {}",
+                progress.message
+            );
+        }
+    }
+
+    #[test]
     fn direct_commit_writes_the_final_key_without_a_rename() {
         let dir = Scratch::new("direct-commit");
         let len = 3 * MB as usize;
@@ -2249,7 +2389,10 @@ mod tests {
 
         let target_uri = dir.uri("target.bin");
         rt.block_on(async {
-            let mut stream = runner.create_stream(CommitMode::DirectWrite).await.unwrap();
+            let mut stream = runner
+                .create_stream(CommitMode::DirectWrite, None)
+                .await
+                .unwrap();
             assert!(
                 stream.temp_path.is_none(),
                 "direct commit must not use a temp output"

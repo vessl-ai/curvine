@@ -44,6 +44,15 @@ pub trait FileSystem<Writer, Reader> {
     /// before calling this method -- the check is owned by the implementation.
     fn create(&self, path: &Path, overwrite: bool) -> impl Future<Output = FsResult<Writer>>;
 
+    /// Exports may defer visibility until completion but must honor [`Self::create`]'s overwrite check.
+    fn create_for_export(
+        &self,
+        path: &Path,
+        overwrite: bool,
+    ) -> impl Future<Output = FsResult<Writer>> {
+        self.create(path, overwrite)
+    }
+
     fn append(&self, path: &Path) -> impl Future<Output = FsResult<Writer>>;
 
     fn exists(&self, path: &Path) -> impl Future<Output = FsResult<bool>>;

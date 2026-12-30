@@ -390,6 +390,22 @@ macro_rules! impl_filesystem_for_enum {
                 }
             }
 
+            async fn create_for_export(
+                &self,
+                path: &::curvine_fs_api::Path,
+                overwrite: bool,
+            ) -> ::curvine_error::FsResult<$crate::UnifiedWriter> {
+                match self {
+                    $(
+                        $(#[$cfg])*
+                        Self::$variant(inner) => {
+                            let writer = inner.create_for_export(path, overwrite).await?;
+                            Ok($crate::UnifiedWriter::$variant(writer))
+                        }
+                    )+
+                }
+            }
+
             async fn append(
                 &self,
                 path: &::curvine_fs_api::Path,

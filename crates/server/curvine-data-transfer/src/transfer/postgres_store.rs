@@ -21,10 +21,9 @@ use crate::transfer::pg_compat::{GenericClient, Row, Transaction};
 use curvine_core_error::ErrorExt;
 use curvine_error::{FsError, FsResult};
 use curvine_model::{
-    normalize_summary_message, StaleTaskAttempt, TaskAttemptStart, TransferJobRecord,
-    TransferLease, TransferListFilter, TransferPlanningProgress, TransferState,
-    TransferStateUpdate, TransferTaskRecord, TransferTaskReport, TransferTaskState,
-    TransferTenantSummary,
+    transfer_failure_summary, StaleTaskAttempt, TaskAttemptStart, TransferJobRecord, TransferLease,
+    TransferListFilter, TransferPlanningProgress, TransferState, TransferStateUpdate,
+    TransferTaskRecord, TransferTaskReport, TransferTaskState, TransferTenantSummary,
 };
 use native_tls::{Certificate, TlsConnector};
 use percent_encoding::percent_decode_str;
@@ -1385,11 +1384,7 @@ fn failed_tasks_message(
         (!message.trim().is_empty()).then_some(message)
     });
     let first_error = first_error.unwrap_or_else(|| "transfer task failed".to_string());
-    Ok(format!(
-        "{} transfer task(s) failed: {}",
-        failed,
-        normalize_summary_message(&first_error)
-    ))
+    Ok(transfer_failure_summary(failed, &first_error))
 }
 
 fn db_u64(value: u64) -> FsResult<i64> {

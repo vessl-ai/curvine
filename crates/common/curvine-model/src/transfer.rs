@@ -38,6 +38,9 @@ pub const TRANSFER_TEMP_XATTR: &str = "curvine.transfer.temp";
 /// every delete-while-replaying into a failed entry.
 pub const SOURCE_NOT_FOUND_MARKER: &str = "source file not found:";
 
+/// Only journal replay may defer this failure to the next close or writer release.
+pub const SOURCE_OPEN_EMPTY_MARKER: &str = "source file is open and empty:";
+
 pub fn is_transfer_temp_path(path: &str) -> bool {
     path.contains(TRANSFER_TEMP_PATH_MARKER)
 }
@@ -631,11 +634,8 @@ impl TransferSummaryAccumulator {
             } else {
                 self.first_error
             };
-            self.summary.progress.message = format!(
-                "{} transfer task(s) failed: {}",
-                self.summary.counts.failed,
-                normalize_summary_message(&first_error)
-            );
+            self.summary.progress.message =
+                transfer_failure_summary(self.summary.counts.failed, &first_error);
         } else {
             self.summary.progress.message = self.last_message;
         }
@@ -652,6 +652,16 @@ pub fn summarize_transfer_tasks<'a>(
         accumulator.push(task);
     }
     accumulator.finish()
+}
+
+/// Preserve the replay marker only for a single failure so it cannot hide another error.
+pub fn transfer_failure_summary(failed: u64, first_error: &str) -> String {
+    let message = normalize_summary_message(first_error);
+    if failed == 1 && first_error.starts_with(SOURCE_OPEN_EMPTY_MARKER) {
+        message
+    } else {
+        format!("{failed} transfer task(s) failed: {message}")
+    }
 }
 
 pub fn normalize_summary_message(message: &str) -> String {

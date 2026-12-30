@@ -593,6 +593,28 @@ pub(super) fn verify_task_outcome(store: &impl TransferStore) {
 }
 
 #[test]
+fn open_empty_marker_survives_only_a_single_matching_failure() {
+    use curvine_model::{summarize_transfer_tasks, SOURCE_OPEN_EMPTY_MARKER};
+
+    let mut open = task(&job(TransferKind::Export));
+    open.state = TransferTaskState::Failed;
+    open.progress.message = format!(
+        "{SOURCE_OPEN_EMPTY_MARKER} close and retry: /{}",
+        "x".repeat(600)
+    );
+    let mut denied = open.clone();
+    denied.task_id = "other".into();
+    denied.progress.message = format!("access denied: /dir/{SOURCE_OPEN_EMPTY_MARKER}/file");
+    let single = summarize_transfer_tasks([&open], 0).progress.message;
+    assert!(single.starts_with(SOURCE_OPEN_EMPTY_MARKER));
+    assert_eq!(single.chars().count(), 512);
+    for tasks in [vec![&denied], vec![&open, &denied]] {
+        let message = summarize_transfer_tasks(tasks, 0).progress.message;
+        assert!(!message.starts_with(SOURCE_OPEN_EMPTY_MARKER), "{message}");
+    }
+}
+
+#[test]
 fn memory_task_outcome() {
     verify_task_outcome(&MemoryTransferStore::new());
 }
