@@ -28,6 +28,7 @@ use curvine_model::{
     encode_task_envelope, FileStatus, MountInfo, TransferCommand, TransferJobInfo,
     TransferJobRecord, TransferKind, TransferSourcePlan, TransferState, TransferTaskInfo,
     TransferTaskRecord, TransferTaskReportInfo, TransferTaskState, WorkerInfo,
+    JOURNAL_EXPORT_SUBMITTER,
 };
 use curvine_proto::{SubmitTaskRequest, TaskEnvelopeProto};
 use curvine_runtime::common::LocalTime;
@@ -272,6 +273,7 @@ impl PlannerContext {
         let walk_source = MountSource {
             context: self,
             mount: &mount,
+            journal_replay: is_journal_export(job),
         };
         // A listing keeps its endpoint permit until its stream ends, so a
         // walk as wide as the limiter could hold every permit and the status
@@ -367,7 +369,7 @@ impl PlannerContext {
                 continue;
             }
             let task_id = format!("{}_task_{}", job.job_id, tasks.len());
-            let source_read_plan_json = self.source_read_plan_json(&path, &status).await?;
+            let source_read_plan_json = self.source_read_plan_json(&path, &status, false).await?;
             total_size += status.len;
             tasks.push(TransferTaskRecord {
                 job_id: job.job_id.clone(),
@@ -509,7 +511,12 @@ impl PlannerContext {
         }
     }
 
-    async fn source_read_plan_json(&self, path: &Path, source: &FileStatus) -> FsResult<String> {
+    async fn source_read_plan_json(
+        &self,
+        path: &Path,
+        source: &FileStatus,
+        journal_replay: bool,
+    ) -> FsResult<String> {
         let blocks = if path.is_cv() {
             let start = Instant::now();
             let blocks = self.master_fs.get_block_locations(path).await;
@@ -521,6 +528,7 @@ impl PlannerContext {
         serde_json::to_string(&TransferSourcePlan {
             source: source.clone(),
             blocks,
+            journal_replay,
         })
         .map_err(|_| {
             FsError::common(format!(
@@ -545,9 +553,14 @@ pub(super) trait WalkSource: Sync {
     ) -> impl Future<Output = FsResult<String>> + Send;
 }
 
+fn is_journal_export(job: &TransferJobRecord) -> bool {
+    job.kind == TransferKind::Export && job.submitter == JOURNAL_EXPORT_SUBMITTER
+}
+
 struct MountSource<'a> {
     context: &'a PlannerContext,
     mount: &'a MountInfo,
+    journal_replay: bool,
 }
 
 impl WalkSource for MountSource<'_> {
@@ -560,7 +573,9 @@ impl WalkSource for MountSource<'_> {
     }
 
     async fn source_read_plan_json(&self, path: &Path, source: &FileStatus) -> FsResult<String> {
-        self.context.source_read_plan_json(path, source).await
+        self.context
+            .source_read_plan_json(path, source, self.journal_replay)
+            .await
     }
 }
 
@@ -1053,13 +1068,28 @@ impl TransferPlannerPlugin for LoadExportPlanner {
         let mount = job_mount_snapshot(job, &context.cache)?;
         let job_info = context.transfer_job_info(job, &mount);
         let kind = job.kind;
+        let journal_replay = is_journal_export(job);
         Ok(Box::new(move |dispatch| {
             let task = dispatch.task;
             let worker = dispatch.worker;
-            let source_meta =
-                serde_json::from_str::<TransferSourcePlan>(&task.source_read_plan_json)
-                    .map(|plan| plan.source)
-                    .unwrap_or_default();
+            let mut source_read_plan_json = task.source_read_plan_json.clone();
+            let plan = if source_read_plan_json.is_empty() {
+                Some(TransferSourcePlan::default())
+            } else {
+                serde_json::from_str::<TransferSourcePlan>(&source_read_plan_json).ok()
+            };
+            let source_meta = if let Some(mut plan) = plan {
+                // A persisted plan from an older planner lacks the replay flag.
+                if plan.journal_replay != journal_replay {
+                    plan.journal_replay = journal_replay;
+                    source_read_plan_json = serde_json::to_string(&plan).map_err(|e| {
+                        FsError::common(format!("Failed to encode export plan: {e}"))
+                    })?;
+                }
+                plan.source
+            } else {
+                FileStatus::default()
+            };
             legacy_load_task_request(
                 kind,
                 &TransferTaskInfo {
@@ -1069,7 +1099,7 @@ impl TransferPlannerPlugin for LoadExportPlanner {
                     source_path: task.source_path.clone(),
                     target_path: task.target_path.clone(),
                     create_time: dispatch.now_ms,
-                    source_read_plan_json: task.source_read_plan_json.clone(),
+                    source_read_plan_json,
                     source_meta,
                     transfer_report: Some(TransferTaskReportInfo {
                         run_id: task.run_id,

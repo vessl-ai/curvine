@@ -121,6 +121,43 @@ fn payload_test_planner() -> TransferPlanner {
 }
 
 #[test]
+fn dispatch_recovers_journal_origin_for_legacy_export_plans() {
+    let planner = payload_test_planner();
+    let worker = WorkerInfo::default();
+    for (submitter, expected) in [
+        (curvine_model::JOURNAL_EXPORT_SUBMITTER, true),
+        ("manual", false),
+    ] {
+        let mut job = job(TransferKind::Export);
+        std::mem::swap(&mut job.source_path, &mut job.target_path);
+        job.submitter = submitter.into();
+        job.mount_snapshot_json = serde_json::to_string(&MountInfo {
+            cv_path: "/target".into(),
+            ufs_path: "file:///source".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut task = task(&job);
+        task.source_read_plan_json = r#"{"blocks":null}"#.into();
+        let request = planner.prepare_task_payload(&job).unwrap()(&TaskDispatchContext {
+            task: &task,
+            worker: &worker,
+            attempt_id: 1,
+            now_ms: 1,
+            report_endpoints: &[],
+        })
+        .unwrap();
+        let payload: TransferTaskInfo = SerdeUtils::deserialize(&request.task_command).unwrap();
+        let plan: TransferSourcePlan =
+            serde_json::from_str(&payload.source_read_plan_json).unwrap();
+        assert_eq!(
+            serde_json::to_value(plan).unwrap()["journal_replay"],
+            expected
+        );
+    }
+}
+
+#[test]
 fn golden_bytes() {
     let planner = payload_test_planner();
     let mut worker = WorkerInfo::new(
@@ -161,6 +198,7 @@ fn golden_bytes() {
         task.source_read_plan_json = serde_json::to_string(&TransferSourcePlan {
             source: source_meta.clone(),
             blocks: None,
+            journal_replay: false,
         })
         .unwrap();
         let dispatch = TaskDispatchContext {

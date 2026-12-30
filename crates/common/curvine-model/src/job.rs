@@ -88,6 +88,9 @@ pub struct TransferSourcePlan {
     pub source: FileStatus,
     #[serde(default)]
     pub blocks: Option<FileBlocks>,
+    /// Only journal replay can rely on a later close to export an open file.
+    #[serde(default)]
+    pub journal_replay: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

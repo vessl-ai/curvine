@@ -20,7 +20,7 @@ use curvine_client_core::file::{CurvineFileSystem, FsReader};
 use curvine_core_error::err_box;
 use curvine_error::{FsError, FsResult};
 use curvine_fs_api::{FileSystem, FsKind, Path, Reader, UfsReadSource, Writer};
-use curvine_model::transfer_failure_message;
+use curvine_model::{transfer_failure_is_retryable, transfer_failure_message};
 use curvine_model::{
     CreateFileOpts, CreateFileOptsBuilder, FileAllocOpts, FileStatus, SetAttrOpts,
     SetAttrOptsBuilder, TtlAction, WorkerTaskProgress, WorkerTaskState, TRANSFER_TEMP_PATH_MARKER,
@@ -150,7 +150,8 @@ impl TransferTaskRunner {
                     WorkerTaskState::Failed => {
                         let progress = self.task.progress();
                         TaskOutcome::Failed {
-                            retryable: progress.loaded_size > 0,
+                            retryable: progress.loaded_size > 0
+                                && transfer_failure_is_retryable(&progress.message),
                             message: progress.message,
                         }
                     }
@@ -208,7 +209,7 @@ impl TransferTaskRunner {
                     };
                     TaskExecution {
                         outcome: TaskOutcome::Failed {
-                            retryable: loaded_size > 0,
+                            retryable: loaded_size > 0 && transfer_failure_is_retryable(&message),
                             message,
                         },
                         remove_task,
@@ -272,10 +273,16 @@ impl TransferTaskRunner {
         let commit_mode = self.commit_mode(&target_path);
         let mut export_reader = None;
         if source_path.is_cv() && FsKind::from_scheme_opt(target_path.scheme()) == FsKind::S3 {
-            let mut reader = self.open_unified(&source_path).await?;
+            let (mut reader, journal_replay) = self.open_unified(&source_path).await?;
             if reader.is_empty() && !reader.status().is_complete() {
-                // A truncate can race replay of an earlier close. The next close exports the rewrite.
                 reader.complete().await?;
+                // Only replay can rely on another journal entry when the writer closes.
+                if !journal_replay {
+                    return Err(FsError::invalid_argument(format!(
+                        "Source {} is still open and empty; close the file and retry the export",
+                        source_path.full_path()
+                    )));
+                }
                 let progress = self.task.update_progress(0, 0, true);
                 if self.task.is_cancel() {
                     return self.finish_canceled().await;
@@ -509,7 +516,7 @@ impl TransferTaskRunner {
         // Reuse the exact snapshot checked before preparing the S3 commit.
         let mut reader = match export_reader {
             Some(reader) => reader,
-            None => self.open_unified(&source_path).await?,
+            None => self.open_unified(&source_path).await?.0,
         };
         if !source_path.is_cv() && target_path.is_cv() {
             reader = reader.with_ufs_source(UfsReadSource::Backfill);
@@ -553,7 +560,9 @@ impl TransferTaskRunner {
             .await?
         {
             CommitTarget::RenameTemp => {
-                self.mark_ufs_commit_source(target_path).await?;
+                if overwrite || FsKind::from_scheme_opt(target_path.scheme()) != FsKind::S3 {
+                    self.mark_ufs_commit_source(target_path).await?;
+                }
                 Ok(None)
             }
             CommitTarget::AlreadyCommitted => {
@@ -734,7 +743,9 @@ impl TransferTaskRunner {
         source_status: FileStatus,
         target_path: &Path,
     ) -> bool {
-        target_status.len == source_status.len
+        // A pre-upload marker and matching length cannot identify the winner of a conditional PUT.
+        FsKind::from_scheme_opt(target_path.scheme()) != FsKind::S3
+            && target_status.len == source_status.len
             && self.has_transfer_commit_marker(&source_status, Some(target_path))
     }
 
@@ -869,33 +880,28 @@ impl TransferTaskRunner {
         attr_builder.build()
     }
 
-    async fn open_unified(&self, path: &Path) -> FsResult<UnifiedReader> {
-        if path.is_cv() {
-            let reader = if self.task.info.source_read_plan_json.is_empty() {
-                self.fs.open(path).await?
-            } else {
-                let plan: curvine_model::TransferSourcePlan =
-                    serde_json::from_str(&self.task.info.source_read_plan_json).map_err(|err| {
-                        FsError::common(format!(
-                            "Invalid CV source read plan for task {} path {}: {}",
-                            self.task.info.task_id,
-                            path.full_path(),
-                            err
-                        ))
-                    })?;
-                match plan.blocks {
-                    Some(file_blocks) => {
-                        FsReader::new(path.clone(), self.fs.fs_context(), file_blocks)?
-                    }
-                    None => self.fs.open(path).await?,
-                }
-            };
-            Ok(UnifiedReader::Cv(reader))
-        } else {
-            // UFS path
-            let ufs = self.get_ufs()?;
-            ufs.open(path).await
+    async fn open_unified(&self, path: &Path) -> FsResult<(UnifiedReader, bool)> {
+        if !path.is_cv() {
+            return Ok((self.get_ufs()?.open(path).await?, false));
         }
+        let plan: curvine_model::TransferSourcePlan =
+            if self.task.info.source_read_plan_json.is_empty() {
+                Default::default()
+            } else {
+                serde_json::from_str(&self.task.info.source_read_plan_json).map_err(|err| {
+                    FsError::common(format!(
+                        "Invalid CV source read plan for task {} path {}: {}",
+                        self.task.info.task_id,
+                        path.full_path(),
+                        err
+                    ))
+                })?
+            };
+        let reader = match plan.blocks {
+            Some(blocks) => FsReader::new(path.clone(), self.fs.fs_context(), blocks)?,
+            None => self.fs.open(path).await?,
+        };
+        Ok((UnifiedReader::Cv(reader), plan.journal_replay))
     }
 
     async fn create_unified(&self, path: &Path) -> FsResult<UnifiedWriter> {
@@ -914,7 +920,10 @@ impl TransferTaskRunner {
             // adapter's metadata round trip on every exported object.
             match ufs.create_for_export(path, overwrite).await {
                 Ok(writer) => Ok(writer),
-                Err(FsError::FileAlreadyExists(_)) if !overwrite => {
+                Err(e @ FsError::FileAlreadyExists(_)) if !overwrite => {
+                    if ufs.fs_kind() == FsKind::S3 {
+                        return Err(e);
+                    }
                     warn!(
                         "transfer task rejected because target exists and overwrite=false: {}",
                         self.log_context()
@@ -2256,6 +2265,71 @@ mod tests {
     }
 
     #[test]
+    fn s3_retry_cannot_claim_a_competing_object_from_length_and_a_source_marker() {
+        let dir = Scratch::new("conditional-export");
+        let target = Path::from_str("s3://bucket/key").unwrap();
+        let mut info = task_info(&dir, "/source", target.full_path(), 1, true);
+        info.job.overwrite = Some(false);
+        let (runner, _rt) = test_runner(info);
+        let source = FileStatus {
+            len: 4,
+            x_attr: runner.cv_commit_attr_opts(7, true).add_x_attr,
+            ..Default::default()
+        };
+        assert!(runner.has_transfer_commit_marker(&source, Some(&target)));
+        let competing = FileStatus {
+            len: 4,
+            ..Default::default()
+        };
+        assert!(!runner.is_committed_ufs_output(&competing, source, &target));
+    }
+
+    #[test]
+    fn only_journal_replay_skips_an_open_empty_s3_source() {
+        use curvine_model::{FileBlocks, WorkerTaskState, WriteType};
+
+        let dir = Scratch::new("open-export");
+        for mode in [WriteType::FsMode, WriteType::CacheMode] {
+            for replay in [None, Some(false), Some(true)] {
+                let mut info = task_info(&dir, "/source", "s3://bucket/key", 1, true);
+                info.job.mount_info.write_type = mode;
+                info.job.mount_info.ufs_path = "unsupported://bucket/".into();
+                let mut plan = serde_json::json!({"blocks": FileBlocks::default()});
+                if let Some(replay) = replay {
+                    plan["journal_replay"] = replay.into();
+                }
+                info.source_read_plan_json = plan.to_string();
+                let (runner, rt) = test_runner(info);
+                let execution = rt.block_on(runner.run());
+                let progress = execution.terminal_report.unwrap().progress;
+                assert_eq!((progress.loaded_size, progress.total_size), (0, 0));
+                if replay == Some(true) {
+                    assert!(matches!(execution.outcome, TaskOutcome::Completed));
+                    assert_eq!(progress.state, WorkerTaskState::Completed);
+                } else {
+                    assert!(
+                        matches!(
+                            execution.outcome,
+                            TaskOutcome::Failed {
+                                retryable: false,
+                                ..
+                            }
+                        ),
+                        "{mode:?} {replay:?}: {:?}",
+                        execution.outcome
+                    );
+                    assert_eq!(progress.state, WorkerTaskState::Failed);
+                    assert!(
+                        progress.message.contains("close") && progress.message.contains("retry"),
+                        "{}",
+                        progress.message
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn only_incomplete_empty_s3_exports_finish_without_touching_the_target() {
         use curvine_model::{FileBlocks, TransferSourcePlan, WorkerTaskState};
 
@@ -2286,6 +2360,7 @@ mod tests {
             info.source_read_plan_json = serde_json::to_string(&TransferSourcePlan {
                 source: info.source_meta.clone(),
                 blocks: Some(FileBlocks::new(status, vec![])),
+                journal_replay: true,
             })
             .unwrap();
 

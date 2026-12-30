@@ -44,6 +44,8 @@ mod http_metrics;
 mod read_metrics;
 #[cfg(all(test, any(feature = "opendal-oss", feature = "opendal-s3")))]
 mod read_metrics_tests;
+#[cfg(feature = "opendal-s3")]
+mod s3_create_only;
 #[cfg(test)]
 mod write_tests;
 
@@ -589,6 +591,7 @@ pub struct OpendalWriter {
     exact_write_chunks: bool,
     writer: Option<opendal::Writer>,
     publish_empty_on_complete: bool,
+    create_only: bool,
     /// Hard upper bound for one chunk upload or abort, including opendal's own
     /// retries.
     operation_timeout: Duration,
@@ -677,6 +680,9 @@ impl OpendalWriter {
     async fn write_chunk_inner(&mut self, chunk: DataSlice) -> FsResult<i64> {
         if self.writer.is_none() {
             let mut writer = self.operator.writer_with(&self.object_path);
+            if self.create_only {
+                writer = writer.if_not_exists(true);
+            }
             // OpenDAL's exact chunk mode holds a full part until the next write.
             // Keep the original upload timing and streaming boundaries on untuned mounts.
             if self.exact_write_chunks {
@@ -762,6 +768,7 @@ impl Writer for OpendalWriter {
             // parts, so it is bounded by `opendal.commit_timeout`.
             let timeout = self.commit_timeout;
             let object_path = self.object_path.clone();
+            let create_only = self.create_only;
             let writer = try_option_mut!(self.writer);
             let res = with_named_deadline(
                 OpendalConf::COMMIT_TIMEOUT,
@@ -769,11 +776,13 @@ impl Writer for OpendalWriter {
                 "complete",
                 &object_path,
                 async {
-                    writer
-                        .close()
-                        .await
-                        .map(|_| ())
-                        .map_err(|e| opendal_error("Failed to close writer", &object_path, e))
+                    writer.close().await.map(|_| ()).map_err(|e| {
+                        if create_only && e.kind() == ErrorKind::ConditionNotMatch {
+                            FsError::file_exists(&object_path)
+                        } else {
+                            opendal_error("Failed to close writer", &object_path, e)
+                        }
+                    })
                 },
             )
             .await;
@@ -807,6 +816,7 @@ impl Writer for OpendalWriter {
 #[derive(Clone)]
 pub struct OpendalFileSystem {
     operator: Operator,
+    create_only_operator: Option<Operator>,
     scheme: String,
     bucket_or_container: String,
     /// Per-object Range size (bytes), configured through OpendalConf.
@@ -894,6 +904,10 @@ impl OpendalFileSystem {
 
         let opendal_conf = OpendalConf::from_map(&conf)
             .map_err(|e| FsError::common(format!("Failed to parse OpenDAL config: {}", e)))?;
+        #[cfg(feature = "opendal-s3")]
+        let mut create_only_operator = None;
+        #[cfg(not(feature = "opendal-s3"))]
+        let create_only_operator = None;
         let operator = match scheme {
             FsKind::SCHEME_FILE => {
                 let builder = Fs::default().root("/");
@@ -974,14 +988,21 @@ impl OpendalFileSystem {
                 // empty token, gets the same page back, and loops forever (mount/list hangs).
                 // Setting `s3.list_objects_version=v1` switches to ListObjects v1, whose lister
                 // falls back to using the last object key as the marker and advances correctly.
-                let settings = S3OperatorSettings::from_conf(&conf)?;
-                let builder = settings.apply(S3::default().bucket(&bucket_or_container));
-
-                let base_op = Operator::new(builder)
-                    .map_err(|e| FsError::common(format!("Failed to create S3 operator: {}", e)))?
-                    .finish();
-
-                Self::add_stability_layers(http_metrics::instrument(base_op), &conf)?
+                let build = || -> FsResult<Operator> {
+                    let settings = S3OperatorSettings::from_conf(&conf)?;
+                    let builder = settings.apply(S3::default().bucket(&bucket_or_container));
+                    Ok(Operator::new(builder)
+                        .map_err(|e| {
+                            FsError::common(format!("Failed to create S3 operator: {}", e))
+                        })?
+                        .finish())
+                };
+                let base_op = http_metrics::instrument(build()?);
+                create_only_operator = Some(Self::add_stability_layers(
+                    s3_create_only::layer(build()?, &base_op),
+                    &conf,
+                )?);
+                Self::add_stability_layers(base_op, &conf)?
             }
 
             #[cfg(feature = "opendal-gcs")]
@@ -1059,6 +1080,7 @@ impl OpendalFileSystem {
 
         Ok(Self {
             operator,
+            create_only_operator,
             scheme: scheme.to_string(),
             bucket_or_container,
             read_chunk_size: opendal_conf.read_chunk_size,
@@ -1370,9 +1392,17 @@ impl OpendalFileSystem {
             .await?;
         }
 
+        let create_only = publish_empty_on_complete && !overwrite;
+        let operator = if create_only {
+            self.create_only_operator
+                .as_ref()
+                .ok_or_else(|| FsError::unsupported("S3 conditional writes are unavailable"))?
+        } else {
+            &self.operator
+        };
         let status = Self::write_status(path);
         Ok(OpendalWriter {
-            operator: self.operator.clone(),
+            operator: operator.clone(),
             path: path.clone(),
             object_path,
             status,
@@ -1383,6 +1413,7 @@ impl OpendalFileSystem {
             exact_write_chunks: self.exact_write_chunks,
             writer: None,
             publish_empty_on_complete,
+            create_only,
             operation_timeout: self.operation_timeout,
             commit_timeout: self.commit_timeout,
             failed: None,
@@ -1456,6 +1487,7 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
                         exact_write_chunks: self.exact_write_chunks,
                         writer: None,
                         publish_empty_on_complete: false,
+                        create_only: false,
                         operation_timeout: self.operation_timeout,
                         commit_timeout: self.commit_timeout,
                         failed: None,
@@ -1810,6 +1842,7 @@ mod range_read_tests {
             for scheme in ["oss", "s3"] {
                 let fs = OpendalFileSystem {
                     operator: operator.clone(),
+                    create_only_operator: None,
                     scheme: scheme.to_string(),
                     bucket_or_container: String::new(),
                     read_chunk_size: chunk_size,
@@ -1925,6 +1958,7 @@ mod delete_tests {
                 operation_timeout: Duration::from_secs(30),
                 list_idle_timeout: Duration::from_secs(30),
                 commit_timeout: Duration::from_secs(30),
+                create_only_operator: None,
             };
 
             let empty = Path::new("file:///empty").unwrap();
@@ -2153,6 +2187,7 @@ mod deadline_tests {
                 operation_timeout: Duration::from_secs(30),
                 list_idle_timeout: Duration::from_secs(30),
                 commit_timeout: Duration::from_secs(30),
+                create_only_operator: None,
             };
 
             let path = Path::new("file:///").unwrap();

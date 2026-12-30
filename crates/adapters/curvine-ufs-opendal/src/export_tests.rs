@@ -30,16 +30,24 @@ enum Call {
     Abort,
 }
 
+#[derive(Default)]
+struct State {
+    calls: Vec<Call>,
+    conditional: Vec<Call>,
+    reject_condition: Option<u16>,
+    object: Option<Vec<u8>>,
+    parts: Vec<u8>,
+}
+
 #[derive(Clone)]
 struct Store {
-    exists: bool,
     reject: Option<Call>,
-    calls: Arc<Mutex<Vec<Call>>>,
+    state: Arc<Mutex<State>>,
 }
 
 impl Store {
     fn calls(&self) -> Vec<Call> {
-        self.calls.lock().unwrap().clone()
+        self.state.lock().unwrap().calls.clone()
     }
 }
 
@@ -55,23 +63,42 @@ impl HttpFetch for Store {
             Method::DELETE if query.contains("uploadId=") => Abort,
             _ => panic!("unexpected request: {} {query}", req.method()),
         };
-        self.calls.lock().unwrap().push(call);
+        let mut state = self.state.lock().unwrap();
+        state.calls.push(call);
+        let mut rejection = None;
+        if let Some(condition) = req.headers().get("If-None-Match") {
+            assert_eq!(condition, "*");
+            assert!(matches!(call, Put(_) | Finish));
+            state.conditional.push(call);
+            rejection = state
+                .reject_condition
+                .or_else(|| state.object.as_ref().map(|_| 412));
+        }
         let (status, body) = match call {
             _ if self.reject == Some(call) => (403, ""),
-            Head if !self.exists => (404, ""),
+            _ if rejection.is_some() => (rejection.unwrap(), ""),
+            Head if state.object.is_none() => (404, ""),
             Start => (200, "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>"),
             Finish => (200, "<CompleteMultipartUploadResult><ETag>etag</ETag></CompleteMultipartUploadResult>"),
             Abort => (204, ""),
             _ => (200, ""),
         };
+        if status == 200 {
+            match call {
+                Put(_) => state.object = Some(req.body().to_vec()),
+                Part(_) => state.parts.extend(req.body().to_vec()),
+                Finish => state.object = Some(std::mem::take(&mut state.parts)),
+                _ => (),
+            }
+        }
         let stream = futures::stream::iter([Ok(Buffer::from(body))]);
         Ok(Response::builder()
             .status(status)
             .header("ETag", "etag")
             .header(
                 "Content-Length",
-                if call == Head && self.exists {
-                    3
+                if call == Head {
+                    state.object.as_ref().map_or(0, Vec::len)
                 } else {
                     body.len()
                 },
@@ -90,9 +117,11 @@ fn fixture(scheme: &str, exists: bool, reject: Option<Call>) -> (OpendalFileSyst
     ]);
     let mut fs = OpendalFileSystem::new(&path, conf).unwrap();
     let store = Store {
-        exists,
         reject,
-        calls: Arc::default(),
+        state: Arc::new(Mutex::new(State {
+            object: exists.then(|| b"old".to_vec()),
+            ..Default::default()
+        })),
     };
     fs.operator = fs
         .operator
@@ -154,6 +183,106 @@ async fn write_parts(writer: &mut OpendalWriter) -> FsResult<()> {
     let chunk = DataSlice::bytes(vec![1; SIZE].into());
     writer.async_write(chunk.clone()).await?;
     writer.async_write(chunk).await
+}
+
+async fn race_at_commit(commit: Call) {
+    let (fs, path, store) = fixture("s3", false, None);
+    let mut writer = fs.create_for_export(&path, false).await.unwrap();
+    let winner = match commit {
+        Put(0) => b"winner".to_vec(),
+        Put(4) => {
+            writer.write(b"ours").await.unwrap();
+            b"peer".to_vec()
+        }
+        Finish => {
+            write_parts(&mut writer).await.unwrap();
+            vec![7; 2 * SIZE]
+        }
+        _ => unreachable!(),
+    };
+    store.state.lock().unwrap().object = Some(winner.clone());
+    let err = writer.complete().await.unwrap_err();
+    assert!(matches!(err, FsError::FileAlreadyExists(_)), "{err}");
+    assert!(writer.complete().await.is_err());
+    let state = store.state.lock().unwrap();
+    assert_eq!(state.conditional, [commit]);
+    assert!(state.object.as_ref() == Some(&winner));
+    if commit == Finish {
+        assert_eq!(state.calls.last(), Some(&Abort));
+    }
+}
+
+#[tokio::test]
+async fn empty_export_cannot_replace_a_concurrent_put() {
+    race_at_commit(Put(0)).await;
+}
+
+#[tokio::test]
+async fn single_put_cannot_replace_a_same_size_object() {
+    race_at_commit(Put(4)).await;
+}
+
+#[tokio::test]
+async fn multipart_commit_cannot_replace_a_same_size_object() {
+    race_at_commit(Finish).await;
+}
+
+#[tokio::test]
+async fn conditional_conflict_is_not_retried() {
+    for multipart in [false, true] {
+        let (fs, path, store) = fixture("s3a", false, None);
+        store.state.lock().unwrap().reject_condition = Some(409);
+        let mut writer = fs.create_for_export(&path, false).await.unwrap();
+        if multipart {
+            write_parts(&mut writer).await.unwrap();
+        }
+        assert!(matches!(
+            writer.complete().await,
+            Err(FsError::FileAlreadyExists(_))
+        ));
+        let state = store.state.lock().unwrap();
+        assert_eq!(state.conditional.len(), 1);
+        assert!(state.object.is_none());
+    }
+}
+
+#[tokio::test]
+async fn rejected_condition_never_falls_back_to_an_unconditional_write() {
+    for (code, multipart) in [(400, false), (501, true)] {
+        let (fs, path, store) = fixture("s3", false, None);
+        store.state.lock().unwrap().reject_condition = Some(code);
+        let mut writer = fs.create_for_export(&path, false).await.unwrap();
+        if multipart {
+            write_parts(&mut writer).await.unwrap();
+        }
+        let error = writer.complete().await.unwrap_err().to_string();
+        assert!(
+            error.contains("If-None-Match") && error.contains(&code.to_string()),
+            "{error}"
+        );
+        let state = store.state.lock().unwrap();
+        assert_eq!(state.conditional.len(), 1);
+        assert!(state.object.is_none());
+    }
+}
+
+#[tokio::test]
+async fn conditional_writer_does_not_change_other_writers_on_the_mount() {
+    let (fs, path, store) = fixture("s3", false, None);
+    let mut exclusive = fs.create_for_export(&path, false).await.unwrap();
+    let mut ordinary = fs.create(&path, false).await.unwrap();
+    ordinary.write(b"plain").await.unwrap();
+    ordinary.complete().await.unwrap();
+    assert!(matches!(
+        exclusive.complete().await,
+        Err(FsError::FileAlreadyExists(_))
+    ));
+    let mut replace = fs.create_for_export(&path, true).await.unwrap();
+    replace.write(b"replacement").await.unwrap();
+    replace.complete().await.unwrap();
+    let state = store.state.lock().unwrap();
+    assert_eq!(state.conditional, [Put(0)]);
+    assert_eq!(state.object.as_deref().unwrap(), b"replacement");
 }
 
 #[tokio::test]
