@@ -132,7 +132,9 @@ pub(crate) fn errno_of(value: &FsError) -> i32 {
         FsError::Expired(_) => Some(libc::ESTALE),
         FsError::Unsupported(_) => Some(libc::ENOSYS),
         FsError::InProgress(_) => Some(libc::EBUSY),
-        FsError::UnsupportedUfsRead(_) => Some(libc::EOPNOTSUPP),
+        FsError::UnsupportedUfsRead(_) | FsError::OperationNotSupported(_) => {
+            Some(libc::EOPNOTSUPP)
+        }
         FsError::ReadOnly(_) => Some(libc::EROFS),
         FsError::CrossDevice(_) => Some(libc::EXDEV),
         _ => None,
@@ -217,6 +219,15 @@ mod tests {
     use super::{errno_label, splice_errno_label, FuseError};
     use curvine_error::FsError;
     use curvine_io::IOError;
+
+    #[test]
+    fn unsupported_operation_is_not_an_unimplemented_syscall() {
+        assert_eq!(
+            super::errno_of(&FsError::operation_not_supported()),
+            libc::EOPNOTSUPP
+        );
+        assert_eq!(super::errno_of(&FsError::unsupported("link")), libc::ENOSYS);
+    }
 
     // Display prints the errno NUMBER first, then the message ("errno 2: ...").
     #[test]

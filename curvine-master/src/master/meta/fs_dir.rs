@@ -551,6 +551,29 @@ impl FsDir {
         Ok(total)
     }
 
+    pub fn needs_cache_refill(&self, inode: &InodeView) -> FsResult<bool> {
+        match inode {
+            InodeView::File(file) => Ok(file.ufs_only()),
+            InodeView::FileEntry(entry) => {
+                let Some(inode) = self.store.get_inode(entry.id, None)? else {
+                    return Ok(false);
+                };
+                match inode.as_file_ref() {
+                    Ok(file) => Ok(file.ufs_only()),
+                    Err(_) => Ok(false),
+                }
+            }
+            InodeView::Dir(dir) => {
+                for child in dir.children_iter() {
+                    if self.needs_cache_refill(child)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+        }
+    }
+
     pub fn free(&mut self, inp: &InodePath, recursive: bool) -> FsResult<FreeResult> {
         let op_ms = LocalTime::mills() as i64;
 

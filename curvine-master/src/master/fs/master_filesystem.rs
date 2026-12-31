@@ -385,6 +385,24 @@ impl MasterFilesystem {
     // Max lost-worker block ids inspected under a single fs_dir write lock.
     const LOST_WORKER_INVALIDATION_CHUNK: usize = Self::BLOCK_REPORT_WRITE_CHUNK;
 
+    fn s3_fs_mode_mount_info(&self, path: &str) -> FsResult<Option<curvine_model::MountInfo>> {
+        let Some(id) = self.mount_table.covering_mount_id(path)? else {
+            return Ok(None);
+        };
+        let info = self.mount_table.get_mount_info_by_id(id)?;
+        if !info.is_fs_mode() {
+            return Ok(None);
+        }
+        let ufs_path = curvine_fs_api::Path::from_str(&info.ufs_path)?;
+        Ok((curvine_fs_api::FsKind::from_scheme_opt(ufs_path.scheme())
+            == curvine_fs_api::FsKind::S3)
+            .then_some(info))
+    }
+
+    fn is_s3_fs_mode_mount(&self, path: &str) -> FsResult<bool> {
+        Ok(self.s3_fs_mode_mount_info(path)?.is_some())
+    }
+
     fn validate_alloc_capacity(
         current_len: i64,
         replicas: u8,
@@ -1165,6 +1183,22 @@ impl MasterFilesystem {
             }
         }
 
+        if self.is_s3_fs_mode_mount(src_canonical)? {
+            if flags.exchange_mode() {
+                return Err(FsError::operation_not_supported());
+            }
+            if let Some(inode) = src_inp.get_last_inode() {
+                if fs_dir.needs_cache_refill(inode.as_ref())? {
+                    if inode.is_dir() {
+                        return err_ext!(FsError::cross_device(
+                            "directory rename requires cached descendants",
+                        ));
+                    }
+                    return Err(FsError::in_progress_msg("rename requires a cache refill"));
+                }
+            }
+        }
+
         // Exchange reuses both existing names; a normal rename writes the
         // destination path.
         if !flags.exchange_mode() {
@@ -1173,7 +1207,6 @@ impl MasterFilesystem {
         if let Some(del_res) = fs_dir.rename(&src_inp, &dst_inp, flags)? {
             self.remove_worker_blocks(&del_res);
         }
-
         Ok(true)
     }
 
@@ -1539,7 +1572,11 @@ impl MasterFilesystem {
             return Ok(FileBlocks::new(status, vec![]));
         }
 
-        self.invalidate_cache_completion(inode.as_file_ref()?);
+        let file = inode.as_file_ref()?;
+        if file.len > 0 && file.ufs_only() && self.is_s3_fs_mode_mount(inp.canonical_path())? {
+            return Err(FsError::in_progress_msg("write requires a cache refill"));
+        }
+        self.invalidate_cache_completion(file);
         let status = fs_dir.reopen_file(&inp, opts.client_name)?;
         let file = inode.as_file_ref()?;
         let blocks = if !file.blocks.is_empty() {
@@ -4631,6 +4668,9 @@ impl MasterFilesystem {
                 dst_path.path()
             )));
         }
+        if self.is_s3_fs_mode_mount(src_path.canonical_path())? {
+            return Err(FsError::operation_not_supported());
+        }
         self.check_path_length(dst_path.canonical_path())?;
         fs_dir.link(src_path, dst_path)
     }
@@ -4671,6 +4711,13 @@ impl MasterFilesystem {
             }
             let file = inode.as_file_ref()?;
             Self::validate_alloc_capacity(file.len, file.replicas, &opts, available)?;
+            if file.ufs_only()
+                && file.len > 0
+                && opts.len > 0
+                && self.is_s3_fs_mode_mount(&fs_dir.get_inode_path(inode.id())?)?
+            {
+                return Err(FsError::in_progress_msg("resize requires a cache refill"));
+            }
             self.invalidate_cache_completion(file);
             let inode_id = inode.id();
             // Journal the canonical source path: replay selects the UFS target
