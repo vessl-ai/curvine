@@ -934,6 +934,31 @@ impl UfsLoader {
         Ok(Path::from_str(path)?)
     }
 
+    fn path_has_live_inode(&self, path: &Path) -> FsResult<bool> {
+        let fs_dir = self.fs_dir.read();
+        let inp = crate::master::meta::inode::InodePath::resolve(
+            fs_dir.root_ptr(),
+            path.full_path(),
+            &fs_dir.store,
+        )?;
+        Ok(inp.get_last_inode().is_some())
+    }
+
+    async fn delete_unowned(&self, path: &Path, key: &Path, mnt: &MountValue) -> FsResult<()> {
+        let ufs = mnt.ufs()?;
+        if self.path_has_live_inode(path)? {
+            return Ok(());
+        }
+        let status = match ufs.get_status(key).await {
+            Err(FsError::FileNotFound(_)) => return Ok(()),
+            other => other?,
+        };
+        if !self.path_has_live_inode(path)? {
+            ufs.delete(key, status.is_dir).await?;
+        }
+        Ok(())
+    }
+
     /// Resolves the mount of `path` and returns its UFS side.
     ///
     /// Same resolution the load-job manager used to provide: mount table ->
@@ -1209,6 +1234,13 @@ impl UfsLoader {
     }
 
     pub async fn complete_file(&self, e: &CompleteFileEntry) -> CommonResult<()> {
+        if e.file
+            .features
+            .x_attr
+            .contains_key(curvine_model::TRANSFER_TEMP_XATTR)
+        {
+            return Ok(());
+        }
         if !e.file.is_complete() || e.file.ufs_only() {
             return Ok(());
         }
@@ -1232,6 +1264,10 @@ impl UfsLoader {
     }
 
     pub async fn rename(&self, e: &RenameEntry) -> CommonResult<()> {
+        if curvine_model::RenameFlags::new(e.flags).contains(curvine_model::RenameFlags::CACHE_FILL)
+        {
+            return Ok(());
+        }
         let src = Path::from_str(&e.src)?;
         let dst = Path::from_str(&e.dst)?;
         if let Some((src_ufs_path, mnt)) = self.get_mnt(&src)? {
@@ -1245,6 +1281,13 @@ impl UfsLoader {
                 return Ok(());
             }
             let ufs = mnt.ufs()?;
+            if ufs.fs_kind() == curvine_fs_api::FsKind::S3 {
+                // A renamed file is cached, even when the source needed a
+                // refill. Publish the live destination before deleting anything.
+                self.submit_export_task(&dst, &mnt).await?;
+                self.delete_unowned(&src, &src_ufs_path, &mnt).await?;
+                return Ok(());
+            }
             if !ufs.exists(&src_ufs_path).await? {
                 warn!(
                     "rename: src file not exists: {}, exporting dst {}",
@@ -1293,7 +1336,14 @@ impl UfsLoader {
             let fs_dir = self.fs_dir.read();
             match fs_dir.store.get_inode(e.ino, None)? {
                 Some(inode) => match inode.as_file_ref() {
-                    Ok(file) => file.is_complete() && !file.ufs_only(),
+                    Ok(file) => {
+                        file.is_complete()
+                            && !file.ufs_only()
+                            && !file
+                                .features
+                                .x_attr
+                                .contains_key(curvine_model::TRANSFER_TEMP_XATTR)
+                    }
                     Err(_) => false,
                 },
                 None => false,
@@ -1329,6 +1379,10 @@ impl UfsLoader {
                 "delete: {} predates mount {} and names its root, leaving the UFS alone",
                 e.path, mnt.info.ufs_path
             );
+            return Ok(());
+        }
+        if mnt.ufs()?.fs_kind() == curvine_fs_api::FsKind::S3 {
+            self.delete_unowned(&path, &ufs_path, &mnt).await?;
             return Ok(());
         }
         // `delete` stats the path itself, so an `exists` pre-check only adds

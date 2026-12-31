@@ -20,6 +20,7 @@ pub use self::test_file_system::TestFileSystem;
 
 mod curvine_file_system;
 pub use self::curvine_file_system::CurvineFileSystem;
+pub use self::curvine_file_system::PendingRequests;
 
 mod plock_wait_registry;
 

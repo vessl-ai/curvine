@@ -16,6 +16,7 @@ use crate::proto::*;
 use crate::state::*;
 use crate::worker_info::TransferWorkerCapabilities;
 use crate::TransferKind;
+use crate::INTERNAL_CONTENT_VERSION;
 use curvine_core_error::{try_err, CommonResult};
 use curvine_sys::version::ComponentVersion;
 use prost::bytes::BytesMut;
@@ -222,6 +223,7 @@ impl ProtoUtils {
     pub fn file_status_to_pb(mut status: FileStatus) -> FileStatusProto {
         let has_ctime = status.x_attr.contains_key(INTERNAL_CTIME_XATTR);
         let ctime = status.ctime();
+        let version = status.content_version();
         // NUL cannot appear in a client xattr name, so every such key is
         // master-owned metadata (ctime, trash markers) and must not leak out.
         status.x_attr.retain(|key, _| !key.starts_with('\0'));
@@ -247,11 +249,19 @@ impl ProtoUtils {
             target: status.target,
             nlink: status.nlink,
             ctime: has_ctime.then_some(ctime),
+            content_version: (version != 0).then_some(version),
+            etag: status.etag,
         }
     }
 
     pub fn file_status_from_pb(status: FileStatusProto) -> FileStatus {
         let mut x_attr = status.x_attr;
+        if let Some(version) = status.content_version {
+            x_attr.insert(
+                INTERNAL_CONTENT_VERSION.to_string(),
+                version.to_le_bytes().to_vec(),
+            );
+        }
         if let Some(ctime) = status.ctime {
             x_attr.insert(
                 INTERNAL_CTIME_XATTR.to_string(),
@@ -278,6 +288,7 @@ impl ProtoUtils {
             mode: status.mode,
             nlink: status.nlink,
             target: status.target,
+            etag: status.etag,
         }
     }
 

@@ -1119,8 +1119,17 @@ impl MasterFilesystem {
     }
 
     pub fn rename<T: AsRef<str>>(&self, src: T, dst: T, flags: RenameFlags) -> FsResult<bool> {
-        let src = src.as_ref();
-        let dst = dst.as_ref();
+        self.rename_if_current(src.as_ref(), dst.as_ref(), flags, None)
+            .map(|r| r.0)
+    }
+
+    pub(crate) fn rename_if_current(
+        &self,
+        src: &str,
+        dst: &str,
+        mut flags: RenameFlags,
+        expected: Option<i64>,
+    ) -> FsResult<(bool, Option<i64>)> {
         self.check_mount_write(src)?;
         self.check_mount_write(dst)?;
 
@@ -1145,7 +1154,7 @@ impl MasterFilesystem {
         // A same-path rename is a no-op even when the path is a view source
         // root, so answer it before the source guard.
         if src_canonical == dst_canonical {
-            return Ok(false);
+            return Ok((false, None));
         }
 
         self.reject_bind_source_mutation(src_canonical)?;
@@ -1183,11 +1192,29 @@ impl MasterFilesystem {
             }
         }
 
+        if expected.is_some_and(|id| src_inp.get_last_inode().is_none_or(|i| i.id() != id)) {
+            return Err(FsError::file_not_found(src));
+        }
+        let mut renamed_id = None;
         if self.is_s3_fs_mode_mount(src_canonical)? {
             if flags.exchange_mode() {
                 return Err(FsError::operation_not_supported());
             }
             if let Some(inode) = src_inp.get_last_inode() {
+                // Report the actual winner under the namespace lock. A stat
+                // after rename could already see a replacement at the destination.
+                renamed_id = inode.is_file().then(|| inode.id());
+                // Only the master can set CACHE_FILL. An ordinary user name
+                // resembling a transfer temp must not suppress write-back.
+                if src_canonical
+                    .strip_prefix(dst_canonical)
+                    .is_some_and(|s| s.starts_with(TRANSFER_TEMP_PATH_MARKER))
+                    && inode
+                        .x_attr()
+                        .is_ok_and(|attrs| attrs.contains_key(TRANSFER_TEMP_XATTR))
+                {
+                    flags.insert(RenameFlags::CACHE_FILL);
+                }
                 if fs_dir.needs_cache_refill(inode.as_ref())? {
                     if inode.is_dir() {
                         return err_ext!(FsError::cross_device(
@@ -1207,7 +1234,7 @@ impl MasterFilesystem {
         if let Some(del_res) = fs_dir.rename(&src_inp, &dst_inp, flags)? {
             self.remove_worker_blocks(&del_res);
         }
-        Ok(true)
+        Ok((true, renamed_id))
     }
 
     pub fn create<T: AsRef<str>>(&self, path: T, create_parent: bool) -> FsResult<FileStatus> {

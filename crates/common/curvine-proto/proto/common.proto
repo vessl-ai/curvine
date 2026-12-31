@@ -78,6 +78,8 @@ message FileStatusProto {
     optional string target = 18;
     required uint32 nlink = 19;
     optional int64 ctime = 20; // Metadata change time in milliseconds
+    optional uint64 content_version = 21; // Write-back generation within this inode
+    optional string etag = 22; // Object-store entity tag, when supplied by the backend
 }
 
 // Describe the worker address information.

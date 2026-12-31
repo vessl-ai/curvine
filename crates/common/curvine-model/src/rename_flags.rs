@@ -43,6 +43,8 @@ bitflags! {
         /// source parent keeps an already-expired mtime, as a direct delete
         /// does, so staging cannot postpone the parent's TTL cleanup.
         const PURGE = 1 << 7;
+        /// Publish a verified cache refill, with no change to the UFS name.
+        const CACHE_FILL = 1 << 8;
     }
 }
 
@@ -82,7 +84,7 @@ impl RenameFlags {
     /// Flags that only the master may set on a rename. Client RPCs carrying
     /// them are rejected so the internal move semantics cannot be forged.
     pub fn internal_mask() -> RenameFlags {
-        RenameFlags::RESTORE | RenameFlags::TRASH | RenameFlags::PURGE
+        RenameFlags::RESTORE | RenameFlags::TRASH | RenameFlags::PURGE | RenameFlags::CACHE_FILL
     }
 
     pub fn exchange_mode(&self) -> bool {
@@ -200,9 +202,12 @@ mod tests {
         let mask = RenameFlags::internal_mask();
         assert_eq!(
             mask,
-            RenameFlags::RESTORE | RenameFlags::TRASH | RenameFlags::PURGE
+            RenameFlags::RESTORE
+                | RenameFlags::TRASH
+                | RenameFlags::PURGE
+                | RenameFlags::CACHE_FILL
         );
-        assert_eq!(mask.value(), (1 << 5) | (1 << 6) | (1 << 7));
+        assert_eq!(mask.value(), (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8));
         assert!(!mask.intersects(
             RenameFlags::NO_REPLACE
                 | RenameFlags::EXCHANGE
@@ -226,14 +231,14 @@ mod tests {
 
     #[test]
     fn new_drops_unknown_bits() {
-        for unknown in [1 << 8, 0xFFFF_FF00, 0x8000_0000, !RenameFlags::all().bits()] {
+        for unknown in [1 << 9, 0xFFFF_FE00, 0x8000_0000, !RenameFlags::all().bits()] {
             let parsed = RenameFlags::new(unknown);
             assert_eq!(parsed, RenameFlags::empty(), "unknown={unknown:#x}");
             assert_eq!(parsed.value(), 0);
         }
 
         let known = RenameFlags::NO_REPLACE | RenameFlags::PURGE;
-        assert_eq!(RenameFlags::new(known.bits() | 0xFFFF_FF00), known);
+        assert_eq!(RenameFlags::new(known.bits() | 0xFFFF_FE00), known);
         assert_eq!(RenameFlags::new(u32::MAX), RenameFlags::all());
     }
 

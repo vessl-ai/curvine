@@ -501,9 +501,9 @@ impl InodeStore {
 
         batch.commit()?;
 
-        // Moving a name into or out of trash changes whether the inode owes
-        // TTL cleanup at all, so the live index has to follow the move.
-        if src_inode.is_trash_entry() != dst_inode.is_trash_entry() {
+        // Trash moves change eligibility; cache publication replaces the
+        // temporary cleanup deadline with the logical file's own policy.
+        if src_inode.expiration_ms().ok() != dst_inode.expiration_ms().ok() {
             self.ttl_bucket_list.add(dst_inode);
         }
 

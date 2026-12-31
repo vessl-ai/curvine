@@ -674,8 +674,12 @@ impl MasterHandler {
     }
 
     pub fn rename0(&self, req_id: i64, header: RenameRequest) -> FsResult<bool> {
+        self.rename_with_id(req_id, header).map(|r| r.0)
+    }
+
+    fn rename_with_id(&self, req_id: i64, header: RenameRequest) -> FsResult<(bool, Option<i64>)> {
         if self.check_is_retry(req_id)? {
-            return Ok(true);
+            return Ok((true, header.expected_inode_id));
         }
         let flags = RenameFlags::new(header.flags);
         // Trash/restore moves carry master-internal semantics (they rewrite
@@ -686,7 +690,9 @@ impl MasterHandler {
                 "rename flags contain a master-internal bit"
             ));
         }
-        let res = self.fs.rename(&header.src, &header.dst, flags);
+        let res =
+            self.fs
+                .rename_if_current(&header.src, &header.dst, flags, header.expected_inode_id);
         self.set_req_cache(req_id, res)
     }
 
@@ -694,8 +700,8 @@ impl MasterHandler {
         let header: RenameRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.src.to_string()), Some(header.dst.to_string()));
 
-        let result = self.rename0(ctx.msg.req_id(), header)?;
-        let rep_header = RenameResponse { result };
+        let (result, inode_id) = self.rename_with_id(ctx.msg.req_id(), header)?;
+        let rep_header = RenameResponse { result, inode_id };
         ctx.response(rep_header)
     }
 

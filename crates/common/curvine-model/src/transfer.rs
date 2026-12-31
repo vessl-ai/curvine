@@ -22,6 +22,7 @@ use std::fmt::Write as _;
 use crate::{MountInfo, StorageType, TtlAction};
 
 pub const TRANSFER_TEMP_PATH_MARKER: &str = ".curvine-transfer-tmp-";
+pub const REFILL_INTERRUPTED: &str = "cache refill interrupted";
 
 /// Inode marker written when a transfer temp output is created. It lets the
 /// master TTL executor recognize a temp output that was renamed into place

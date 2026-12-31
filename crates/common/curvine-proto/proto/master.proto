@@ -231,10 +231,12 @@ message RenameRequest {
     required string src = 1;
     required string dst = 2;
     required uint32 flags = 3;
+    optional int64 expected_inode_id = 4;
 }
 
 message RenameResponse {
     required bool result = 1;
+    optional int64 inode_id = 2;
 }
 
 // Apply for allocation of blocks.

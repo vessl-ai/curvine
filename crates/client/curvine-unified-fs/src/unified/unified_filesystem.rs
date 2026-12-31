@@ -151,7 +151,19 @@ impl UnifiedFileSystem {
 
         let batch_size = (conf.transfer.enable_batch_load && conf.transfer.is_standalone())
             .then_some(conf.transfer.client_batch_size);
-        let cv = CurvineFileSystem::with_rt_and_client_name(conf, rt.clone(), client_name)?;
+        let mut cv = CurvineFileSystem::with_rt_and_client_name(conf, rt.clone(), client_name)?;
+        cv.set_refill(|cv, path, status, cancel| {
+            Box::pin(async move {
+                let info = cv
+                    .get_mount_info(&path)
+                    .await?
+                    .filter(|m| m.is_fs_mode())
+                    .ok_or_else(|| FsError::unsupported_ufs_read(path.path()))?;
+                let mount = MountValue::new(info)?;
+                let opts = cv.create_opts_builder().build();
+                Self::stage_ufs_file(&cv, &path, &mount, opts, &status, cancel).await
+            })
+        });
         let mut fs = UnifiedFileSystem {
             cv,
             mount_cache: Arc::new(MountCache::new(update_interval_ms)),
@@ -778,10 +790,46 @@ impl UnifiedFileSystem {
     }
 
     async fn submit_async_cache(&self, source_path: &str) -> FsResult<(String, String, String)> {
+        let path = Path::from_str(source_path)?;
+        if let Some(mount) = self.mount_cache.get_mount(self, &path).await? {
+            if mount.info.is_fs_mode() && mount.ufs()?.fs_kind() == FsKind::S3 {
+                let cv_path = if path.is_cv() {
+                    path.clone()
+                } else {
+                    mount.get_cv_path(&path)?
+                };
+                let path = self.mount_cache.canonical_cv_path(&cv_path)?;
+                let mount = if let Some(source) = mount.info.bind_of {
+                    self.mount_cache
+                        .get_mount(self, &path)
+                        .await?
+                        .filter(|m| m.info.mount_id == source)
+                        .ok_or_else(|| FsError::common("cache source changed during bind lookup"))?
+                } else {
+                    mount
+                };
+                match self.cv.get_block_locations(&path).await {
+                    Ok(current) => {
+                        if current.storage_policy.ufs_only() {
+                            Self::stage_ufs_file(
+                                &self.cv,
+                                &path,
+                                &mount,
+                                self.cv.create_opts_builder().build(),
+                                &current,
+                                None,
+                            )
+                            .await?;
+                        }
+                        return Ok(("CacheFill".into(), String::new(), source_path.into()));
+                    }
+                    Err(FsError::FileNotFound(_)) => (), // An external object still needs a load.
+                    Err(err) => return Err(err),
+                }
+            }
+        }
         let client = TransferClient::with_context(self.fs_context())?;
-        let command = self
-            .cache_transfer_command(&Path::from_str(source_path)?)
-            .await?;
+        let command = self.cache_transfer_command(&path).await?;
         let target_path = command.target_path.clone();
         let rep = match submit_transfer_with_backoff(&client, command).await {
             Ok(rep) => rep,
@@ -1062,6 +1110,15 @@ impl UnifiedFileSystem {
         opts: CreateFileOpts,
         cv_len: i64,
     ) -> FsResult<()> {
+        if mnt.info.is_fs_mode() && mnt.ufs()?.fs_kind() == FsKind::S3 {
+            let current = self.cv.get_block_locations(path).await?;
+            if current.len != cv_len || !current.storage_policy.ufs_only() {
+                return err_box!("file changed before cache refill: {}", path);
+            }
+            return Self::stage_ufs_file(&self.cv, path, mnt, opts, &current, None)
+                .await
+                .map(|_| ());
+        }
         let opts = mnt.info.merge_create_opts(opts);
         let ufs_path = mnt.get_ufs_path(path)?;
         let mut reader = mnt.ufs()?.open(&ufs_path).await?;
@@ -1089,6 +1146,26 @@ impl UnifiedFileSystem {
         writer.complete().await?;
 
         Ok(())
+    }
+
+    async fn stage_ufs_file(
+        cv: &CurvineFileSystem,
+        path: &Path,
+        mnt: &MountValue,
+        opts: CreateFileOpts,
+        current: &FileStatus,
+        cancel: Option<Arc<tokio::sync::Notify>>,
+    ) -> FsResult<i64> {
+        let ufs_path = mnt.get_ufs_path(path)?;
+        let reader = mnt.ufs()?.open(&ufs_path).await?;
+        cv.stage_refill(
+            path,
+            mnt.info.merge_create_opts(opts),
+            current,
+            reader,
+            cancel,
+        )
+        .await
     }
 
     pub async fn open_for_write(&self, path: &Path) -> FsResult<UnifiedWriter> {
@@ -1166,21 +1243,20 @@ impl UnifiedFileSystem {
                     Ok(UnifiedWriter::Cv(writer))
                 }
 
-                Some((_, mount)) if mount.info.is_fs_mode() => {
+                Some((ufs_path, mount)) if mount.info.is_fs_mode() => {
                     let opts = mount.info.merge_create_opts(opts);
                     let mut writer = self
                         .open_cv_writer(path, opts.clone(), flags, alloc_first_block)
                         .await?;
-                    if writer.file_blocks().data_exists() || flags.overwrite() {
+                    // S3 refills before opening, under a master-side refusal
+                    // gate. Other backends keep their existing copy-on-open.
+                    if writer.file_blocks().data_exists()
+                        || flags.overwrite()
+                        || FsKind::from_scheme_opt(ufs_path.scheme()) == FsKind::S3
+                    {
                         Ok(UnifiedWriter::Cv(writer))
                     } else {
                         writer.complete().await?;
-
-                        info!(
-                            "copying data from UFS to CV, path={}, len={}",
-                            path,
-                            writer.status().len
-                        );
                         self.copy_ufs_file(path, &mount, opts.clone(), writer.status().len)
                             .await?;
 
@@ -1314,11 +1390,26 @@ impl UnifiedFileSystem {
         dst: &Path,
         flags: RenameFlags,
     ) -> FsResult<bool> {
+        self.rename_with_cancel(src, dst, flags, None)
+            .await
+            .map(|r| r.0)
+    }
+
+    pub async fn rename_with_cancel(
+        &self,
+        src: &Path,
+        dst: &Path,
+        flags: RenameFlags,
+        cancel: Option<Arc<tokio::sync::Notify>>,
+    ) -> FsResult<(bool, Option<i64>)> {
         let fut = async {
             let dst_mount = self.get_mount_checked(dst, RpcCode::Rename).await?;
             match self.get_mount_checked(src, RpcCode::Rename).await? {
-                None => self.cv.rename_with_flags(src, dst, flags).await,
+                None => self.cv.rename_with_cancel(src, dst, flags, cancel).await,
                 Some((src_ufs, mount)) => {
+                    if mount.info.is_fs_mode() {
+                        return self.cv.rename_with_cancel(src, dst, flags, cancel).await;
+                    }
                     if !flags.is_empty() {
                         return err_ext!(FsError::unsupported(
                             "rename flags through unified mount"
@@ -1345,7 +1436,7 @@ impl UnifiedFileSystem {
                     let src_canonical = self.mount_cache.canonical_cv_path(src)?;
                     let dst_canonical = self.mount_cache.canonical_cv_path(dst)?;
                     if src_canonical == dst_canonical {
-                        return Ok(true);
+                        return Ok((true, None));
                     }
                     let res = mount.ufs()?.rename(&src_ufs, &dst_ufs).await?;
 
@@ -1357,7 +1448,7 @@ impl UnifiedFileSystem {
                         }
                     }
 
-                    Ok(res)
+                    Ok((res, None))
                 }
             }
         };

@@ -42,16 +42,20 @@ use curvine_model::{
 };
 use curvine_runtime::common::{ByteUnit, TimeSpent};
 use curvine_runtime::runtime::Runtime;
+use curvine_runtime::sync::FastDashMap;
 use curvine_sys as sys;
 use curvine_sys::FFIUtils;
 use log::{debug, info, warn};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::sync::Arc;
+use tokio::sync::Notify;
 
 const FUSE_TIME_GRANULARITY_NS: u32 = 1_000_000;
 /// Fragment size used by FUSE statfs block counters.
 const STATFS_FRAGMENT_SIZE: u32 = 4 * ByteUnit::KB as u32;
+
+pub type PendingRequests = Arc<parking_lot::RwLock<Arc<FastDashMap<u64, Arc<Notify>>>>>;
 
 struct ReaddirEntry {
     status: Arc<FileStatus>,
@@ -64,6 +68,7 @@ pub struct CurvineFileSystem {
     state: Arc<NodeState>,
     conf: FuseConf,
     plock_waits: Arc<PlockWaitRegistry>,
+    pending_requests: PendingRequests,
 }
 
 impl CurvineFileSystem {
@@ -148,6 +153,7 @@ impl CurvineFileSystem {
             state,
             conf: fuse_conf,
             plock_waits: PlockWaitRegistry::new(),
+            pending_requests: Arc::new(parking_lot::RwLock::new(Arc::new(FastDashMap::default()))),
         };
 
         Ok(fuse_fs)
@@ -244,6 +250,10 @@ impl CurvineFileSystem {
         &self.fs
     }
 
+    pub(crate) fn set_pending_requests(&self, pending: Arc<FastDashMap<u64, Arc<Notify>>>) {
+        *self.pending_requests.write() = pending;
+    }
+
     fn validate_set_xattr_flags(flags: u32, exists: bool) -> FuseResult<()> {
         let create = libc::XATTR_CREATE as u32;
         let replace = libc::XATTR_REPLACE as u32;
@@ -334,9 +344,28 @@ impl CurvineFileSystem {
         self.ensure_writable_path(&old_path)?;
         self.ensure_writable_path(&new_path)?;
 
+        let cancel = self
+            .pending_requests
+            .read()
+            .get(&header.unique)
+            .map(|notify| notify.clone());
         self.state
-            .fs_rename(old_id, old_name, new_dir, new_name, flags)
-            .await?;
+            .fs_rename(old_id, old_name, new_dir, new_name, flags, cancel)
+            .await
+            .map_err(|err| {
+                if err.to_string().contains(curvine_model::REFILL_INTERRUPTED) {
+                    crate::FuseError::from_errno_msg(
+                        libc::EINTR,
+                        std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "rename refill interrupted",
+                        )
+                        .into(),
+                    )
+                } else {
+                    err
+                }
+            })?;
 
         self.state.invalid_cache(old_id, None, INVAL_REASON_RENAME);
         if new_dir != old_id {
@@ -1242,6 +1271,10 @@ impl CurvineFileSystem {
 }
 
 impl fs::FileSystem for CurvineFileSystem {
+    fn set_pending_requests(&self, pending: Arc<FastDashMap<u64, Arc<Notify>>>) {
+        CurvineFileSystem::set_pending_requests(self, pending);
+    }
+
     async fn init(&self, op: Init<'_>) -> FuseResult<fuse_init_out> {
         if !Self::abi_supported(op.arg.major, op.arg.minor) {
             let message = Self::unsupported_abi_message(op.arg.major, op.arg.minor);

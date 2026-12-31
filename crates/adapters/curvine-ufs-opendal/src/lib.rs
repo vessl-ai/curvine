@@ -1328,6 +1328,7 @@ impl OpendalFileSystem {
             block_size: 4 * 1024 * 1024,
             mode: 0o777,
             storage_policy: StoragePolicy::new_ufs(),
+            etag: metadata.etag().map(str::to_owned),
             ..Default::default()
         }
     }

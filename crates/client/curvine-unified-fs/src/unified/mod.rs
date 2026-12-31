@@ -307,6 +307,7 @@ impl_reader_for_enum! {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 pub enum UfsFileSystem {
     #[cfg(feature = "opendal")]

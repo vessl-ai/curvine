@@ -21,7 +21,8 @@ use curvine_core_error::{err_box, err_ext, CommonResult};
 use curvine_error::{FsError, FsResult};
 use curvine_model::{
     is_special_file_type, BlockLocation, CommitBlock, CreateFileOpts, ExtendedBlock, FileAllocOpts,
-    FileType, StoragePolicy, INTERNAL_CTIME_XATTR, MAX_FILE_BLOCKS, MAX_FILE_SIZE,
+    FileType, StoragePolicy, INTERNAL_CONTENT_VERSION, INTERNAL_CTIME_XATTR, MAX_FILE_BLOCKS,
+    MAX_FILE_SIZE,
 };
 use curvine_runtime::common::LocalTime;
 use serde::{Deserialize, Serialize};
@@ -72,6 +73,11 @@ impl InodeFile {
     /// one of those two: `create_with_opts` and the O_TRUNC branch of
     /// `open_file`.
     pub(crate) fn check_storable(opts: &CreateFileOpts) -> FsResult<()> {
+        if opts.x_attr.keys().any(|key| key.starts_with('\0')) {
+            return Err(FsError::invalid_argument(
+                "reserved internal xattr on create",
+            ));
+        }
         if opts.replicas > Self::MAX_REPLICAS {
             return err_box!(
                 "The replica number {} exceeds the {} an inode can store",
@@ -273,7 +279,26 @@ impl InodeFile {
         }
     }
 
+    pub fn content_version(&self) -> u64 {
+        self.features
+            .x_attr
+            .get(INTERNAL_CONTENT_VERSION)
+            .and_then(|bytes| bytes.as_slice().try_into().ok())
+            .map(u64::from_le_bytes)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn advance_content_version(&mut self) {
+        let version = self.content_version();
+        let attrs = &mut self.features.x_attr;
+        attrs.insert(
+            INTERNAL_CONTENT_VERSION.to_string(),
+            (version + 1).to_le_bytes().to_vec(),
+        );
+    }
+
     pub fn reopen(&mut self, client_name: impl AsRef<str>) -> Option<ExtendedBlock> {
+        self.advance_content_version();
         self.features.set_writing(client_name.as_ref().to_string());
         self.storage_policy.detach_ufs();
         if let Some(last_block) = self.get_block_mut(-1) {
@@ -363,6 +388,7 @@ impl InodeFile {
         self.block_size = opts.block_size as u32;
         let storage_policy = opts.storage_policy;
         self.storage_policy.overwrite(storage_policy.clone());
+        self.advance_content_version();
         self.mtime = mtime;
         self.update_ctime(mtime);
 

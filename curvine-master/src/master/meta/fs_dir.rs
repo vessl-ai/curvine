@@ -28,7 +28,7 @@ use curvine_error::{MAX_FILE_BLOCKS, MAX_FILE_SIZE};
 use curvine_model::{
     BlockLocation, CommitBlock, CreateFileOpts, ExtendedBlock, FileAllocOpts, FileLock, FileStatus,
     FreeResult, LeaderSnapshotInfo, ListOptions, ListResult, MkdirOpts, MountInfo, RenameFlags,
-    SetAttrOpts, TrashEntry, TtlAction, WorkerAddress, INTERNAL_CTIME_XATTR,
+    SetAttrOpts, TrashEntry, TtlAction, WorkerAddress, INTERNAL_CTIME_XATTR, TRANSFER_TEMP_XATTR,
 };
 use curvine_runtime::common::{LocalTime, TimeSpent};
 use curvine_runtime::sync::AtomicCounter;
@@ -702,6 +702,35 @@ impl FsDir {
             Some(v) => v,
         };
 
+        let mut new_inode = src_inode.as_ref().clone_metadata();
+        if flags.contains(RenameFlags::CACHE_FILL) {
+            let file = new_inode.as_file_mut()?;
+            let token = file.features.x_attr.get(TRANSFER_TEMP_XATTR).cloned();
+            if let Some(dst) = dst_inp.get_last_inode() {
+                let old = dst.as_file_ref()?;
+                let expected = dst.to_file_status(dst_inp.path())?.refill_token();
+                if !old.ufs_only()
+                    || !old.is_complete()
+                    || !file.is_complete()
+                    || file.len != old.len
+                    || !file.data_exists()
+                    || token.as_ref() != Some(&expected)
+                {
+                    return Err(FsError::file_exists(dst_inp.path()));
+                }
+                // Keep the staging inode's block ownership, but the logical
+                // file's metadata, including its acknowledgement and version.
+                file.features = old.features.clone();
+                file.storage_policy = old.storage_policy.clone();
+                file.storage_policy.state = curvine_model::StorageState::Both;
+                file.mtime = old.mtime;
+                file.atime = mtime;
+            } else if token.as_deref() != Some(&[1]) {
+                // Only a load of an external object can introduce a new name.
+                return Err(FsError::file_not_found(dst_inp.path()));
+            }
+        }
+
         let del_res = if let Some(dst_inode) = dst_inp.get_last_inode() {
             let src_is_file = src_inode.is_file();
             let dst_is_file = dst_inode.is_file();
@@ -739,7 +768,6 @@ impl FsDir {
         };
 
         // Modify the time and name of the rename node.
-        let mut new_inode = src_inode.as_ref().clone_metadata();
         new_inode.change_name(new_name);
         new_inode.set_parent_id(dst_parent.id());
         new_inode.update_ctime(mtime);
@@ -1120,6 +1148,7 @@ impl FsDir {
         let id = file.id();
         let writers_before = file.writer_clients();
         file.complete(len, &commit_block, client_name, only_flush)?;
+        file.advance_content_version();
         // After `complete` validated the length, so a rejected request keeps
         // the block. The journaled CompleteFile entry carries the shrunk list.
         let released = release_block_id.and_then(|v| file.release_unwritten_block(v));
@@ -1864,6 +1893,7 @@ impl FsDir {
 
         let writers_before = file.writer_clients();
         file.complete(file.len, &[], "", true)?;
+        file.advance_content_version();
         let mut del_res = DeleteResult::new();
         for meta in del_blocks {
             // Listed even with no location.
