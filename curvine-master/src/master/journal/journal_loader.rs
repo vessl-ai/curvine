@@ -17,6 +17,7 @@
 use crate::common::UfsFactory;
 use crate::master::fs::MasterFilesystem;
 use crate::master::journal::master_transfer_client;
+use crate::master::journal::ufs_loader::ReplayState;
 use crate::master::journal::*;
 use crate::master::meta::inode::InodeView::File;
 use crate::master::meta::inode::{InodePath, InodeView, EMPTY_PARENT_ID};
@@ -62,7 +63,7 @@ pub struct JournalLoader {
     ufs_loader: UfsLoader,
     log_store: RocksLogStorage,
     sender: AsyncSender<ApplyMsg>,
-    fsm_state: Arc<Mutex<FsmState>>,
+    fsm_state: Arc<Mutex<ReplayState>>,
     retain_checkpoint_num: usize,
     ignore_reply_error: bool,
     batch_size: u64,
@@ -147,7 +148,7 @@ impl JournalLoader {
         // writer and watermarks the apply loop uses. The write-back itself is
         // dispatched to the transfer service, looped back to this master's own
         // RPC endpoint when transfer runs embedded.
-        let fsm_state = Arc::new(Mutex::new(FsmState::default()));
+        let fsm_state = Arc::new(Mutex::new(ReplayState::default()));
         let ufs_factory = Arc::new(UfsFactory::with_rt(&cluster_conf.client, rt.clone()));
         let transfer = master_transfer_client(cluster_conf, rt.clone())?;
         let ufs_loader = UfsLoader::new(
@@ -195,7 +196,7 @@ impl JournalLoader {
         Ok(loader)
     }
 
-    fn fsm_state(&self) -> CommonResult<MutexGuard<'_, FsmState>> {
+    fn fsm_state(&self) -> CommonResult<MutexGuard<'_, ReplayState>> {
         match self.fsm_state.lock() {
             Ok(state) => Ok(state),
             Err(e) => err_box!("fsm_state lock poisoned: {}", e),
@@ -203,7 +204,7 @@ impl JournalLoader {
     }
 
     fn fsm_state_snapshot(&self) -> CommonResult<FsmState> {
-        Ok(self.fsm_state()?.clone())
+        Ok(self.fsm_state()?.fsm.clone())
     }
 
     fn abort_on_fatal_apply_error(message: impl AsRef<str>) -> ! {
@@ -221,8 +222,8 @@ impl JournalLoader {
     fn set_applied(&self, applied: AppliedIndex) -> CommonResult<()> {
         let mut state = self.fsm_state()?;
         let applied_index = applied.index;
-        state.applied = applied;
-        self.refresh_fsm_metrics(&state);
+        state.fsm.applied = applied;
+        self.refresh_fsm_metrics(&state.fsm);
         drop(state);
         self.follower_readiness.observe_applied(applied_index);
         self.hard_state_changed(&self.log_store.hard_state());
@@ -257,7 +258,7 @@ impl JournalLoader {
     /// Refresh gauges only: never advance metadata/UFS replay watermarks just
     /// to make monitoring appear caught up.
     fn refresh_metrics(&self) -> CommonResult<()> {
-        self.refresh_fsm_metrics(&*self.fsm_state()?);
+        self.refresh_fsm_metrics(&self.fsm_state()?.fsm);
         self.hard_state_changed(&self.log_store.hard_state());
         Ok(())
     }
@@ -291,7 +292,7 @@ impl JournalLoader {
     /// must be replayed, otherwise a failover silently loses whichever
     /// mutations were not committed yet when the election happened.
     fn replay_entry(&self, already_applied: bool, entry: &JournalEntry) -> CommonResult<()> {
-        if already_applied {
+        if already_applied && !matches!(entry, JournalEntry::UfsApplied(_)) {
             return Ok(());
         }
 
@@ -369,9 +370,12 @@ impl JournalLoader {
         }
         let mut snapshot = None;
         let mut applied = Self::build_applied(entry);
+        applied.op_id = cur.applied.op_id;
 
         for (seq, op_entry) in batch.batch.into_iter().enumerate() {
-            applied.op_id = op_entry.op_id();
+            // UfsApplied refers to an earlier operation. It must not rewind the
+            // operation allocator when this state is restored from a snapshot.
+            applied.op_id = applied.op_id.max(op_entry.op_id());
             applied.rpc_id = op_entry.rpc_id();
 
             match op_entry {
@@ -658,7 +662,20 @@ impl JournalLoader {
             description: "Before the metadata store is checkpointed for a snapshot",
             context: {"checkpoint_dir" => dir_option.is_some()},
         }
-        let fsm_state = self.fsm_state_snapshot()?;
+        let committed = self.fs_dir.read().committed_ufs_marker();
+        let fsm_state = {
+            let state = self.fsm_state()?;
+            let mut fsm = state.fsm.clone();
+            if committed.index < state.last_local_ufs_op_index {
+                // Local effects without a replicated marker must be replayable.
+                fsm.ufs_applied = committed;
+            } else {
+                // Metadata-only entries need no marker. Compact through them
+                // without treating their op IDs as proof of a UFS write.
+                fsm.ufs_applied.op_id = committed.op_id;
+            }
+            fsm
+        };
         let dir = match dir_option {
             Some(dir) => dir,
             None => {
@@ -826,7 +843,8 @@ impl JournalLoader {
             let mut fs_dir = self.fs_dir.write();
             fs_dir.reset_storage()?;
         }
-        *self.fsm_state()? = FsmState::default();
+        self.ufs_loader.clear_window_state();
+        *self.fsm_state()? = ReplayState::default();
         // Do not let replay advance against an incomplete mount table.
         self.mnt_mgr.restore().map_err(|err| err.to_string())?;
         self.refresh_metrics()?;
@@ -913,6 +931,7 @@ impl JournalLoader {
         let mut fs_dir = self.fs_dir.write();
         fs_dir.restore(&restore_path, checkpoint_size)?;
         fs_dir.update_op_id(snapshot.fsm_state.op_id());
+        fs_dir.reset_ufs_applied(snapshot.fsm_state.ufs_applied.clone());
         drop(fs_dir);
         let restore_ms = spend.used_ms();
         spend.reset();
@@ -923,7 +942,11 @@ impl JournalLoader {
         // Restore both watermarks as the snapshot recorded them. `ufs_applied`
         // may lag `applied`, and that owed range is replayed from the entries
         // the log store keeps, so it must not be clamped to the snapshot index.
-        *self.fsm_state()? = snapshot.fsm_state;
+        self.ufs_loader.clear_window_state();
+        *self.fsm_state()? = ReplayState {
+            fsm: snapshot.fsm_state,
+            ..Default::default()
+        };
         self.refresh_metrics()?;
         self.refresh_replay_readiness()?;
 
@@ -1169,6 +1192,7 @@ impl JournalLoader {
             &src_inp,
             &dst_inp,
             entry.mtime,
+            entry.op_id,
             RenameFlags::new(entry.flags),
             if RenameFlags::new(entry.flags).exchange_mode()
                 && entry.src_inode_id != 0
@@ -1303,22 +1327,26 @@ impl JournalLoader {
 
     pub fn release_writer(&self, entry: ReleaseWriterEntry) -> CommonResult<()> {
         let mut fs_dir = self.fs_dir.write();
-        fs_dir.release_writer(entry.ino, &entry.client)?;
+        fs_dir.release_writer_at(entry.ino, &entry.client, entry.op_id)?;
         Ok(())
     }
 
     pub fn ufs_applied(&self, entry: UfsAppliedEntry) -> CommonResult<()> {
-        let mut lock = self.fsm_state()?;
-        if entry.index <= lock.ufs_applied.index {
-            return Ok(());
-        }
-        lock.ufs_applied = AppliedIndex {
+        // The local worker may already have advanced past this index. Only
+        // applying the marker here makes it eligible to authorise a free.
+        let marker = AppliedIndex {
             op_id: entry.op_id,
             rpc_id: entry.rpc_id,
             term: entry.term,
             index: entry.index,
         };
-        self.refresh_fsm_metrics(&lock);
+        self.fs_dir.write().commit_ufs_applied(marker.clone());
+        let mut lock = self.fsm_state()?;
+        if entry.index <= lock.fsm.ufs_applied.index {
+            return Ok(());
+        }
+        lock.fsm.ufs_applied = marker;
+        self.refresh_fsm_metrics(&lock.fsm);
         Ok(())
     }
 
@@ -1426,7 +1454,7 @@ impl AppStorage for JournalLoader {
 
     fn get_fsm_state(&self) -> FsmState {
         match self.fsm_state.lock() {
-            Ok(state) => state.clone(),
+            Ok(state) => state.fsm.clone(),
             Err(e) => {
                 error!("fatal fsm_state lock poisoned: {}", e);
                 std::process::abort();
@@ -1967,6 +1995,26 @@ mod tests {
             (1, 1),
             "nothing is owed once the replayer caught up"
         );
+        assert_eq!(loader.fs_dir.read().committed_ufs_applied(), 0);
+        let marker = JournalEntry::UfsApplied(UfsAppliedEntry {
+            op_id: 5,
+            rpc_id: 0,
+            term: 1,
+            index: 1,
+        });
+        // Even a locally pre-applied batch must commit the marker. Repeating
+        // the entry does not undo the proof or apply the metadata twice.
+        let mut batch = JournalBatch::new(2);
+        batch.push(marker);
+        let entry = Entry {
+            index: 2,
+            term: 1,
+            data: batch.encode().unwrap(),
+            ..Default::default()
+        };
+        loader.apply0(true, true, &entry)?;
+        loader.apply0(true, false, &entry)?;
+        assert_eq!(loader.fs_dir.read().committed_ufs_applied(), 5);
 
         drop(loader);
         js.shutdown();
@@ -2054,7 +2102,7 @@ mod tests {
 
         // Entry 1 is the hole; entry 2 is on disk behind it.
         loader.log_store.set_entries(&[valid_entry(2, 5)])?;
-        loader.fsm_state()?.applied = AppliedIndex {
+        loader.fsm_state()?.fsm.applied = AppliedIndex {
             term: 5,
             index: 2,
             ..Default::default()
@@ -2737,9 +2785,164 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn snapshot_compacts_metadata_only_prefix_after_reset() -> FsResult<()> {
+        let (conf, root) = ignore_reply_error_conf("snapshot-reset", false);
+        let js = JournalSystem::from_conf(&conf)?;
+        let loader = js.journal_loader();
+        let rt = conf.journal.create_runtime();
+        let entries = [
+            valid_entry(1, 3),
+            valid_entry(2, 3),
+            mkdir_entry(3, "/owed", 1001),
+        ];
+        loader.log_store.append(&entries)?;
+        for entry in &entries {
+            loader.apply0(true, true, entry)?;
+            rt.block_on(loader.ufs_loader.replay_entry(entry))?;
+        }
+        // Rebuild only the prefix that never needed a replicated marker.
+        loader.reset0()?;
+        for entry in &entries[..2] {
+            loader.apply0(true, true, entry)?;
+            rt.block_on(loader.ufs_loader.replay_entry(entry))?;
+        }
+        let state = loader.create_snapshot0(None)?.fsm_state;
+        assert_eq!((state.ufs_applied.index, state.ufs_applied.op_id), (2, 0));
+        assert_eq!(state.compact(), 1);
+        drop(loader);
+        js.shutdown();
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_compacts_metadata_after_the_last_committed_ufs_effect() -> FsResult<()> {
+        for window in [1, 4] {
+            let (mut conf, root) = ignore_reply_error_conf("snapshot-compact", false);
+            conf.journal.ufs_replay_window = window;
+            let js = JournalSystem::from_conf(&conf)?;
+            let loader = js.journal_loader();
+            let rt = conf.journal.create_runtime();
+            let replay = |entries: &[Entry]| -> FsResult<()> {
+                loader.log_store.append(entries)?;
+                for entry in entries {
+                    loader.apply0(true, true, entry)?;
+                }
+                if window == 1 {
+                    rt.block_on(loader.ufs_loader.drain_replay_for_test())?;
+                } else {
+                    rt.block_on(loader.ufs_loader.drain_windowed_for_test())?;
+                }
+                Ok(())
+            };
+            // The contiguous window ends *after* the operation that owes a marker.
+            replay(&[mkdir_entry(1, "/owed", 1001), valid_entry(2, 3)])?;
+            assert_eq!(
+                loader.create_snapshot0(None)?.fsm_state.ufs_applied.index,
+                0
+            );
+            let mut batch = JournalBatch::new(1);
+            batch.push(JournalEntry::UfsApplied(UfsAppliedEntry {
+                term: 3,
+                index: 1,
+                op_id: 501,
+                rpc_id: 7,
+            }));
+            let mut metadata = JournalBatch::new(1);
+            metadata.push(JournalEntry::SetAttr(SetAttrEntry {
+                op_id: 502,
+                rpc_id: 9,
+                path: "/owed".into(),
+                opts: curvine_model::SetAttrOptsBuilder::new().mtime(900).build(),
+            }));
+            replay(&[
+                Entry {
+                    index: 3,
+                    term: 4,
+                    data: batch.encode()?,
+                    ..Default::default()
+                },
+                Entry {
+                    index: 4,
+                    term: 5,
+                    data: metadata.encode()?,
+                    ..Default::default()
+                },
+            ])?;
+            assert_eq!(loader.get_fsm_state().ufs_applied.op_id, 502);
+            let snapshot = loader.create_snapshot0(None)?;
+            let state = &snapshot.fsm_state;
+            let marker = &state.ufs_applied;
+            assert_eq!(marker.index, state.applied.index);
+            assert_eq!((marker.index, marker.term, marker.rpc_id), (4, 5, 9));
+            assert_eq!(marker.op_id, 501);
+            // Raft retains the boundary entry itself.
+            assert_eq!(state.compact(), state.applied.index - 1);
+            assert!(!snapshot
+                .files_data
+                .as_ref()
+                .unwrap()
+                .files
+                .iter()
+                .any(|f| f.path == OWED_ENTRIES_FILE));
+            loader.apply_snapshot0(snapshot)?;
+            assert_eq!(loader.ufs_loader.replay_range()?, (4, 4));
+            assert_eq!(loader.fs_dir.read().committed_ufs_applied(), 501);
+            drop(loader);
+            js.shutdown();
+            let _ = fs::remove_dir_all(root);
+        }
+        Ok(())
+    }
+
     // A snapshot taken while UFS replay is behind must carry the owed journal
     // range: a member that receives the snapshot over the wire never had it,
     // and without it its UFS replay reports a gap after promotion.
+    #[test]
+    fn snapshot_replays_locally_completed_but_uncommitted_suffix() -> FsResult<()> {
+        let (conf, root) = ignore_reply_error_conf("snapshot-marker", false);
+        let js = JournalSystem::from_conf(&conf)?;
+        let loader = js.journal_loader();
+        let rt = conf.journal.create_runtime();
+        // CacheInvalidation (valid_entry) alone has no UFS effect to retain.
+        let mut owed = mkdir_entry(2, "/owed", 1001);
+        owed.term = 4;
+        let entries = [valid_entry(1, 3), owed];
+        loader.log_store.append(&entries)?;
+        for entry in &entries {
+            loader.apply0(true, true, entry)?;
+            rt.block_on(loader.ufs_loader.replay_entry(entry))?;
+        }
+        loader.ufs_applied(UfsAppliedEntry {
+            term: 3,
+            index: 1,
+            op_id: 40,
+            rpc_id: 7,
+        })?;
+        assert_eq!(loader.ufs_loader.replay_range()?, (2, 2));
+        let snapshot = loader.create_snapshot0(None)?;
+        let marker = &snapshot.fsm_state.ufs_applied;
+        assert_eq!(
+            (marker.index, marker.term, marker.op_id, marker.rpc_id),
+            (1, 3, 40, 7)
+        );
+        assert!(snapshot
+            .files_data
+            .as_ref()
+            .unwrap()
+            .files
+            .iter()
+            .any(|f| f.path == OWED_ENTRIES_FILE));
+        loader.apply_snapshot0(snapshot)?;
+        assert_eq!(loader.ufs_loader.replay_range()?, (1, 2));
+        assert_eq!(loader.fs_dir.read().committed_ufs_applied(), 40);
+        drop(loader);
+        js.shutdown();
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
     #[test]
     fn snapshot_payload_carries_the_owed_ufs_journal_range() -> CommonResult<()> {
         let conf = JournalConf {

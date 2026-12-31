@@ -35,11 +35,12 @@ use crate::common::UfsFactory;
 use crate::worker::task::transfer_task_runner::TransferTaskRunner;
 use curvine_client_core::file::CurvineFileSystem;
 use curvine_error::{ErrorKind, FsError, FsResult};
-use curvine_fs_api::Path;
+use curvine_fs_api::{FileSystem, FsKind, Path};
 use curvine_model::{
     plan_resync, resync_plan_is_stale, ResyncAction, ResyncTaskPlan, TransferKind,
     WorkerTaskProgress, WorkerTaskState,
 };
+use curvine_model::{CreateFileOpts, SetAttrOptsBuilder};
 use log::{info, warn};
 use std::sync::Arc;
 
@@ -185,6 +186,32 @@ impl ResyncExecutor {
         )
     }
 
+    async fn sync_inode(&self, path: &Path, opts: CreateFileOpts, overwrite: bool) -> FsResult<()> {
+        let mount = &self.task.info.job.mount_info;
+        let backing = mount.get_ufs_path(path)?;
+        let verified = if FsKind::from_scheme_opt(backing.scheme()) == FsKind::S3 {
+            let status = self.factory.get_ufs(mount)?.get_status(&backing).await?;
+            if status.len != opts.ufs_len || status.mtime != opts.storage_policy.ufs_mtime {
+                return Err(FsError::common(
+                    "S3 object changed since resync was planned",
+                ));
+            }
+            Some(status)
+        } else {
+            None
+        };
+        let client = self.fs.fs_client();
+        let created = client.create_with_opts(path, opts, overwrite).await?;
+        if let Some(status) = verified {
+            let mut attrs = SetAttrOptsBuilder::new().ufs_mtime(status.mtime).build();
+            attrs.ufs_etag = status.etag;
+            client
+                .set_attr_if_current(path, attrs, Some(&created))
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn reconcile(&self) -> FsResult<Reconciled> {
         let info = &self.task.info;
         let plan: ResyncTaskPlan =
@@ -253,14 +280,14 @@ impl ResyncExecutor {
                     opts.expected_ufs_mtime = Some(planned.ufs_mtime);
                     opts.expected_len = Some(planned.len);
                 }
-                client.create_with_opts(&cv_path, opts, true).await?;
+                self.sync_inode(&cv_path, opts, true).await?;
                 format!("rewritten: {path} (ufs_mtime={ufs_mtime}, len={ufs_len})")
             }
             ResyncAction::Create { .. } if plan.load => return Ok(Reconciled::Load),
             ResyncAction::Create { ufs_mtime, ufs_len } => {
                 let opts = mount.get_sync_opts(&self.fs.conf().client, ufs_mtime, ufs_len);
-                match client.create_with_opts(&cv_path, opts, false).await {
-                    Ok(_) => format!("created: {path} (ufs_mtime={ufs_mtime}, len={ufs_len})"),
+                match self.sync_inode(&cv_path, opts, false).await {
+                    Ok(()) => format!("created: {path} (ufs_mtime={ufs_mtime}, len={ufs_len})"),
                     // The entry appeared after the planner's listing. Never
                     // overwrite it here: the next resync reconciles it with the
                     // normal checks.

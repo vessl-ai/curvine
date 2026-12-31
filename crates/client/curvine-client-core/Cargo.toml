@@ -41,6 +41,6 @@ linked-hash-map = { workspace = true }
 rand = { workspace = true }
 
 [features]
-default = ["opendal-s3"]
+default = []
 opendal-s3 = ["curvine-ufs-opendal/opendal-s3"]
 test-util = []

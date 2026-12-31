@@ -62,6 +62,7 @@ fn set_attr_opts() -> SetAttrOpts {
         add_x_attr: HashMap::from([("user.tag".to_string(), b"v".to_vec())]),
         remove_x_attr: vec!["user.old".to_string()],
         ufs_mtime: Some(1_300),
+        ufs_etag: None,
     }
 }
 

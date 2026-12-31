@@ -1262,10 +1262,21 @@ impl FsClient {
     }
 
     pub async fn set_attr(&self, path: &Path, opts: SetAttrOpts) -> FsResult<FileStatus> {
+        self.set_attr_if_current(path, opts, None).await
+    }
+
+    pub async fn set_attr_if_current(
+        &self,
+        path: &Path,
+        opts: SetAttrOpts,
+        expected: Option<&FileStatus>,
+    ) -> FsResult<FileStatus> {
         let _mutation_guard = self.mutation_guard([path]);
         let req = SetAttrRequest {
             path: path.encode(),
             opts: ProtoUtils::set_attr_opts_to_pb(opts),
+            expected_inode_id: expected.map(|s| s.id),
+            expected_content_version: expected.map(FileStatus::content_version),
         };
         let rep: SetAttrResponse = self.rpc(RpcCode::SetAttr, req).await?;
         Ok(ProtoUtils::file_status_from_pb(rep.status))

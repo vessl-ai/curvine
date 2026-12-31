@@ -3016,6 +3016,7 @@ dependencies = [
  "curvine-ufs-api",
  "futures",
  "lance-io",
+ "libc",
  "log",
  "object_store",
  "once_cell",
@@ -3110,6 +3111,7 @@ dependencies = [
  "http 1.6.0",
  "log",
  "opendal",
+ "roxmltree",
  "tokio",
 ]
 

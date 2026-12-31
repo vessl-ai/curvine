@@ -403,11 +403,14 @@ message SetAttrOptsProto {
     map<string, bytes> add_x_attr = 10;
     repeated string remove_x_attr = 11;
     optional int64 ufs_mtime = 12;
+    optional string ufs_etag = 13;
 }
 
 message SetAttrRequest {
     required string path = 1;
     required SetAttrOptsProto opts = 2;
+    optional int64 expected_inode_id = 3;
+    optional uint64 expected_content_version = 4;
 }
 
 message SetAttrResponse {

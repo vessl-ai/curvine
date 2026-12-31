@@ -109,6 +109,14 @@ pub struct MasterConf {
     #[serde(skip)]
     pub ttl_checker_interval_unit: DurationUnit,
 
+    /// Minimum age of an S3 acknowledgement before a cached copy can be freed.
+    pub free_verification_grace: String,
+    #[serde(skip)]
+    pub free_verification_grace_unit: DurationUnit,
+    /// In-process fixtures only. A configuration file cannot lower the safety floor.
+    #[serde(skip)]
+    pub allow_short_free_grace_for_test: bool,
+
     pub ttl_bucket_interval: String,
     #[serde(skip)]
     pub ttl_bucket_interval_unit: DurationUnit,
@@ -283,6 +291,7 @@ impl MasterConf {
 
         // Initialize TTL duration units
         self.ttl_checker_interval_unit = DurationUnit::from_str(&self.ttl_checker_interval)?;
+        self.free_verification_grace_unit = DurationUnit::from_str(&self.free_verification_grace)?;
         self.ttl_bucket_interval_unit = DurationUnit::from_str(&self.ttl_bucket_interval)?;
         self.ttl_max_retry_duration_unit = DurationUnit::from_str(&self.ttl_max_retry_duration)?;
         self.ttl_retry_interval_unit = DurationUnit::from_str(&self.ttl_retry_interval)?;
@@ -411,6 +420,15 @@ impl MasterConf {
 
     pub fn ttl_checker_interval_ms(&self) -> u64 {
         self.ttl_checker_interval_unit.as_millis()
+    }
+
+    pub fn free_verification_grace_ms(&self) -> u64 {
+        let configured = self.free_verification_grace_unit.as_millis();
+        if self.allow_short_free_grace_for_test {
+            configured
+        } else {
+            configured.max(3_600_000)
+        }
     }
 
     pub fn ttl_bucket_interval_ms(&self) -> u64 {
@@ -555,6 +573,9 @@ impl Default for MasterConf {
 
             ttl_checker_interval: "1h".to_string(),
             ttl_checker_interval_unit: Default::default(),
+            free_verification_grace: "1h".to_string(),
+            free_verification_grace_unit: Default::default(),
+            allow_short_free_grace_for_test: false,
 
             ttl_bucket_interval: "1h".to_string(),
             ttl_bucket_interval_unit: Default::default(),

@@ -144,7 +144,9 @@ impl StoragePolicy {
     pub fn save_ufs(&mut self, ufs_mtime: i64) {
         if ufs_mtime > 0 {
             self.ufs_mtime = ufs_mtime;
-            self.state = StorageState::Both;
+            if self.state != StorageState::Ufs {
+                self.state = StorageState::Both;
+            }
         }
     }
 

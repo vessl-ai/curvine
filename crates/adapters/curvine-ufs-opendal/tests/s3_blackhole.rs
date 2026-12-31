@@ -138,6 +138,26 @@ fn stat_on_blackholed_endpoint_times_out() {
     });
 }
 
+#[test]
+fn exact_marker_stat_on_blackholed_endpoint_times_out() {
+    let fs = blackholed_fs();
+    let path = Path::new("s3://bucket/object.bin").unwrap();
+    let rt = AsyncRuntime::single();
+
+    rt.block_on(async move {
+        let start = Instant::now();
+        let result = tokio::time::timeout(PATIENCE, fs.stat_exact_etag(&path, true)).await;
+        assert!(
+            result.is_ok(),
+            "exact marker stat stayed started past the deadline"
+        );
+        let err = result
+            .unwrap()
+            .expect_err("a blackholed exact marker stat must not succeed");
+        assert_bounded_timeout(start, err);
+    });
+}
+
 /// The cold-read entry point: `open` stats the object before any GET.
 #[test]
 fn open_on_blackholed_endpoint_times_out() {
