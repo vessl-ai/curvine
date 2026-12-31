@@ -338,6 +338,31 @@ impl_filesystem_for_enum! {
 }
 
 impl UfsFileSystem {
+    pub async fn stat_replayed(&self, path: &Path, marker: bool) -> FsResult<Option<String>> {
+        #[cfg(feature = "opendal")]
+        if let Self::Opendal(fs) = self {
+            if fs.fs_kind() == FsKind::S3 {
+                return fs.stat_exact_etag(path, marker).await;
+            }
+        }
+        Ok(self.get_status(path).await?.etag)
+    }
+
+    pub async fn delete_replayed(
+        &self,
+        path: &Path,
+        marker: bool,
+        etag: Option<String>,
+    ) -> FsResult<()> {
+        #[cfg(feature = "opendal")]
+        if let Self::Opendal(fs) = self {
+            if fs.fs_kind() == FsKind::S3 {
+                return fs.delete_if_match(path, marker, etag).await;
+            }
+        }
+        self.delete(path, marker).await.map(|_| ())
+    }
+
     pub fn new(
         path: &Path,
         conf: HashMap<String, String>,

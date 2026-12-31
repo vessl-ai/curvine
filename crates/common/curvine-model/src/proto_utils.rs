@@ -695,6 +695,7 @@ impl ProtoUtils {
             add_x_attr: opts.add_x_attr,
             remove_x_attr: opts.remove_x_attr,
             ufs_mtime: opts.ufs_mtime,
+            ufs_etag: opts.ufs_etag,
         }
     }
 
@@ -712,6 +713,7 @@ impl ProtoUtils {
             add_x_attr: opts.add_x_attr,
             remove_x_attr: opts.remove_x_attr,
             ufs_mtime: opts.ufs_mtime,
+            ufs_etag: opts.ufs_etag,
         }
     }
 

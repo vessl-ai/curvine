@@ -17,7 +17,7 @@ use crate::master::journal::{
     CompleteFileEntry, DeleteEntry, JournalBatch, JournalEntry, JournalWriter, MkdirEntry,
     ReleaseWriterEntry, RenameEntry,
 };
-use crate::master::meta::inode::InodeDir;
+use crate::master::meta::inode::{InodeDir, InodeView};
 use crate::master::{Master, MasterMetrics, MountManager, SyncFsDir};
 use curvine_config::{ClusterConf, JournalConf};
 use curvine_core_error::{err_box, CommonResult};
@@ -25,7 +25,8 @@ use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_fs_api::{FileSystem, Path};
 use curvine_model::{
-    TransferCommand, TransferKind, TransferState, SOURCE_NOT_FOUND_MARKER, SOURCE_OPEN_EMPTY_MARKER,
+    FileType, TransferCommand, TransferKind, TransferState, SOURCE_NOT_FOUND_MARKER,
+    SOURCE_OPEN_EMPTY_MARKER,
 };
 use curvine_raft::proto::raft::{AppliedIndex, FsmState};
 use curvine_raft::raft::storage::{LogStorage, RocksLogStorage};
@@ -81,6 +82,14 @@ struct ExportJob {
     state: TransferState,
 }
 
+/// Keep the local effect boundary and replay cursor under the same lock. Only
+/// the projected FsmState is persisted; a restore starts with no local effects.
+#[derive(Default)]
+pub(super) struct ReplayState {
+    pub fsm: FsmState,
+    pub last_local_ufs_op_index: u64,
+}
+
 #[derive(Clone)]
 pub struct UfsLoader {
     /// Mount lookup for the replay path. Only fs_mode mounts owe a UFS effect.
@@ -106,7 +115,7 @@ pub struct UfsLoader {
     /// effects, and this worker reads it directly instead of buffering entries.
     log_store: RocksLogStorage,
     journal_writer: Arc<JournalWriter>,
-    fsm_state: Arc<Mutex<FsmState>>,
+    fsm_state: Arc<Mutex<ReplayState>>,
     retry_interval: Duration,
     metrics: &'static MasterMetrics,
     /// Independent entries applied concurrently; `1` is the historical
@@ -241,7 +250,7 @@ pub(crate) fn master_transfer_client(
 
 impl UfsLoader {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub(super) fn new(
         mount_manager: Arc<MountManager>,
         ufs_factory: Arc<UfsFactory>,
         transfer: TransferClient,
@@ -249,7 +258,7 @@ impl UfsLoader {
         conf: &JournalConf,
         log_store: RocksLogStorage,
         journal_writer: Arc<JournalWriter>,
-        fsm_state: Arc<Mutex<FsmState>>,
+        fsm_state: Arc<Mutex<ReplayState>>,
     ) -> CommonResult<Self> {
         let copy_timeout = match DurationUnit::from_str(&conf.ufs_copy_timeout) {
             Ok(unit) => unit.as_duration(),
@@ -304,7 +313,7 @@ impl UfsLoader {
 
     fn fsm_state_snapshot(&self) -> CommonResult<FsmState> {
         match self.fsm_state.lock() {
-            Ok(state) => Ok(state.clone()),
+            Ok(state) => Ok(state.fsm.clone()),
             Err(e) => err_box!("fsm_state lock poisoned: {}", e),
         }
     }
@@ -348,12 +357,12 @@ impl UfsLoader {
             self.clear_progress();
             return self.idle().await;
         }
-
         let Some((from, to)) = self.owed_range() else {
             return self.idle().await;
         };
 
         if from >= to {
+            self.repair_one().await;
             return self.idle().await;
         }
 
@@ -404,7 +413,7 @@ impl UfsLoader {
         info!("ufs replayer stopped");
     }
 
-    fn clear_window_state(&self) {
+    pub(super) fn clear_window_state(&self) {
         if let Ok(mut completed) = self.completed.lock() {
             completed.clear();
         }
@@ -419,11 +428,11 @@ impl UfsLoader {
             self.clear_window_state();
             return self.idle().await;
         }
-
         let Some((from, to)) = self.owed_range() else {
             return self.idle().await;
         };
         if from >= to {
+            self.repair_one().await;
             // Nothing is owed: applied-ahead results, if any, are already
             // covered by the watermark and would only grow this map.
             self.clear_window_state();
@@ -583,7 +592,7 @@ impl UfsLoader {
             drain_prefix(&mut completed, from)
         };
         let reached = reached?;
-        if let Err(e) = self.advance(reached.clone()) {
+        if let Err(e) = self.advance(reached.clone(), marker.as_ref()) {
             warn!("ufs replay: advancing the watermark failed: {}", e);
             return None;
         }
@@ -875,8 +884,9 @@ impl UfsLoader {
         for op in &ops {
             self.apply_entry(op).await?;
         }
-        self.advance(applied.clone())?;
-        Ok((!ops.is_empty()).then_some(applied))
+        let marker = (!ops.is_empty()).then(|| applied.clone());
+        self.advance(applied, marker.as_ref())?;
+        Ok(marker)
     }
 
     /// Decode one journal entry into the UFS operations it owes and the
@@ -891,7 +901,8 @@ impl UfsLoader {
         let batch = JournalBatch::decode(&entry.data)?;
         let mut ops = Vec::new();
         for op_entry in batch.batch {
-            applied.op_id = op_entry.op_id();
+            // A trailing UfsApplied carries an older operation id.
+            applied.op_id = applied.op_id.max(op_entry.op_id());
             applied.rpc_id = op_entry.rpc_id();
 
             match &op_entry {
@@ -914,18 +925,21 @@ impl UfsLoader {
         }
     }
 
-    /// Advance `ufs_applied` for one replayed entry.
-    fn advance(&self, applied: AppliedIndex) -> CommonResult<()> {
+    /// A contiguous window can end in metadata after its last UFS effect.
+    fn advance(&self, applied: AppliedIndex, marker: Option<&AppliedIndex>) -> CommonResult<()> {
         let mut state = match self.fsm_state.lock() {
             Ok(state) => state,
             Err(e) => return err_box!("fsm_state lock poisoned: {}", e),
         };
-        if applied.index >= state.ufs_applied.index {
-            state.ufs_applied = applied;
+        if let Some(marker) = marker {
+            state.last_local_ufs_op_index = state.last_local_ufs_op_index.max(marker.index);
+        }
+        if applied.index >= state.fsm.ufs_applied.index {
+            state.fsm.ufs_applied = applied;
         }
         self.metrics
             .journal_ufs_applied
-            .set(state.ufs_applied.index as i64);
+            .set(state.fsm.ufs_applied.index as i64);
         Ok(())
     }
 
@@ -934,27 +948,126 @@ impl UfsLoader {
         Ok(Path::from_str(path)?)
     }
 
-    fn path_has_live_inode(&self, path: &Path) -> FsResult<bool> {
+    fn live_file_type(&self, path: &Path) -> FsResult<Option<FileType>> {
         let fs_dir = self.fs_dir.read();
         let inp = crate::master::meta::inode::InodePath::resolve(
             fs_dir.root_ptr(),
             path.full_path(),
             &fs_dir.store,
         )?;
-        Ok(inp.get_last_inode().is_some())
+        Ok(inp.get_last_inode().and_then(|inode| match inode.as_ref() {
+            InodeView::File(file) => Some(file.file_type),
+            InodeView::Dir(_) => Some(FileType::Dir),
+            InodeView::FileEntry(_) => None,
+        }))
+    }
+
+    async fn delete_if_type_unowned(
+        &self,
+        path: &Path,
+        key: &Path,
+        mnt: &MountValue,
+        owner: FileType,
+    ) -> FsResult<()> {
+        let ufs = mnt.ufs()?;
+        if self.live_file_type(path)? == Some(owner) {
+            return Ok(());
+        }
+        let marker = owner == FileType::Dir;
+        let Some(etag) = ufs.stat_replayed(key, marker).await? else {
+            return Ok(());
+        };
+        // The ETag must belong to the exact key observed between these owner checks.
+        if self.live_file_type(path)? == Some(owner) {
+            return Ok(());
+        }
+        match ufs.delete_replayed(key, marker, Some(etag)).await {
+            Ok(()) => Ok(()),
+            Err(err) => match ufs.stat_replayed(key, marker).await? {
+                None => Ok(()),
+                Some(_) => Err(err),
+            },
+        }
+    }
+
+    async fn repair_one(&self) {
+        let item = self.fs_dir.read().free_repair_queue.lock().pop_front();
+        let Some((id, generation)) = item else {
+            return;
+        };
+        let result: FsResult<()> = async {
+            let path = {
+                let fs_dir = self.fs_dir.read();
+                let Some(inode) = fs_dir.store.get_inode(id, None)? else {
+                    return Ok(());
+                };
+                let Ok(file) = inode.as_file_ref() else {
+                    return Ok(());
+                };
+                if file.file_type != FileType::File
+                    || !file.is_complete()
+                    || file.ufs_only()
+                    || file.content_version() != generation
+                {
+                    return Ok(());
+                }
+                let path = Path::from_str(fs_dir.get_inode_path(id)?)?;
+                let inp = crate::master::meta::inode::InodePath::resolve(
+                    fs_dir.root_ptr(),
+                    path.full_path(),
+                    &fs_dir.store,
+                )?;
+                let pending_op = inp
+                    .inodes
+                    .iter()
+                    .map(|inode| inode.last_ufs_op_id())
+                    .max()
+                    .unwrap_or_default();
+                if pending_op > fs_dir.committed_ufs_applied() {
+                    return Ok(());
+                }
+                path
+            };
+            if let Some((_, mnt)) = self.get_mnt(&path)? {
+                self.submit_export_task(&path, &mnt).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(err) = result {
+            warn!("free repair of inode {} failed: {}", id, err);
+        }
     }
 
     async fn delete_unowned(&self, path: &Path, key: &Path, mnt: &MountValue) -> FsResult<()> {
         let ufs = mnt.ufs()?;
-        if self.path_has_live_inode(path)? {
-            return Ok(());
+        let mut markers = vec![(path.clone(), key.clone())];
+        self.delete_if_type_unowned(path, key, mnt, FileType::File)
+            .await?;
+
+        // S3 has no atomic directory delete: visit every descendant key, including
+        // when a new directory now has the same Curvine path as the deleted one.
+        let mut dirs = vec![key.clone()];
+        while let Some(dir) = dirs.pop() {
+            let statuses = match ufs.list_status(&dir).await {
+                Err(FsError::FileNotFound(_)) => continue,
+                other => other?,
+            };
+            for status in statuses {
+                let child = Path::from_str(&status.path)?;
+                let cv_path = mnt.info.get_cv_path(&child)?;
+                if status.is_dir {
+                    markers.push((cv_path, child.clone()));
+                    dirs.push(child);
+                } else {
+                    self.delete_if_type_unowned(&cv_path, &child, mnt, FileType::File)
+                        .await?;
+                }
+            }
         }
-        let status = match ufs.get_status(key).await {
-            Err(FsError::FileNotFound(_)) => return Ok(()),
-            other => other?,
-        };
-        if !self.path_has_live_inode(path)? {
-            ufs.delete(key, status.is_dir).await?;
+        for (path, key) in markers.into_iter().rev() {
+            self.delete_if_type_unowned(&path, &key, mnt, FileType::Dir)
+                .await?;
         }
         Ok(())
     }
@@ -1282,9 +1395,18 @@ impl UfsLoader {
             }
             let ufs = mnt.ufs()?;
             if ufs.fs_kind() == curvine_fs_api::FsKind::S3 {
-                // A renamed file is cached, even when the source needed a
-                // refill. Publish the live destination before deleting anything.
-                self.submit_export_task(&dst, &mnt).await?;
+                // Publish only a live regular file or directory in an fs_mode mount.
+                if let Some((dst_ufs, dst_mnt)) = self.get_mnt(&dst)? {
+                    match self.live_file_type(&dst)? {
+                        Some(FileType::File) | Some(FileType::Dir) => {
+                            self.submit_export_task(&dst, &dst_mnt).await?;
+                        }
+                        _ => {
+                            self.delete_if_type_unowned(&dst, &dst_ufs, &dst_mnt, FileType::File)
+                                .await?;
+                        }
+                    }
+                }
                 self.delete_unowned(&src, &src_ufs_path, &mnt).await?;
                 return Ok(());
             }

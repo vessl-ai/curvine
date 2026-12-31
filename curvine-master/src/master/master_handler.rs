@@ -1481,7 +1481,12 @@ impl MasterHandler {
         ctx.set_audit(Some(header.path.to_string()), None);
 
         let opts = ProtoUtils::set_attr_opts_from_pb(header.opts);
-        let status = self.fs.set_attr(header.path, opts)?;
+        let status = self.fs.set_attr_if_current(
+            header.path,
+            opts,
+            header.expected_inode_id,
+            header.expected_content_version,
+        )?;
 
         ctx.response(SetAttrResponse {
             status: ProtoUtils::file_status_to_pb(status),

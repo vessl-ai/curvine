@@ -402,6 +402,9 @@ pub struct SetAttrOpts {
     pub add_x_attr: HashMap<String, Vec<u8>>,
     pub remove_x_attr: Vec<String>,
     pub ufs_mtime: Option<i64>,
+    // RPC-only; the durable receipt is in add_x_attr. Keep legacy bincode layout.
+    #[serde(skip)]
+    pub ufs_etag: Option<String>,
 }
 
 impl SetAttrOpts {
@@ -425,6 +428,7 @@ impl SetAttrOpts {
             add_x_attr,
             remove_x_attr: vec![],
             ufs_mtime: None,
+            ufs_etag: None,
         }
     }
 }
@@ -442,6 +446,7 @@ pub struct SetAttrOptsBuilder {
     add_x_attr: HashMap<String, Vec<u8>>,
     remove_x_attr: Vec<String>,
     ufs_mtime: Option<i64>,
+    ufs_etag: Option<String>,
 }
 
 impl Default for SetAttrOptsBuilder {
@@ -465,6 +470,7 @@ impl SetAttrOptsBuilder {
             add_x_attr: HashMap::new(),
             remove_x_attr: vec![],
             ufs_mtime: None,
+            ufs_etag: None,
         }
     }
 
@@ -528,6 +534,11 @@ impl SetAttrOptsBuilder {
         self
     }
 
+    pub fn ufs_etag(mut self, etag: Option<String>) -> Self {
+        self.ufs_etag = etag;
+        self
+    }
+
     pub fn build(self) -> SetAttrOpts {
         SetAttrOpts {
             recursive: self.recursive,
@@ -542,6 +553,7 @@ impl SetAttrOptsBuilder {
             add_x_attr: self.add_x_attr,
             remove_x_attr: self.remove_x_attr,
             ufs_mtime: self.ufs_mtime,
+            ufs_etag: self.ufs_etag,
         }
     }
 }

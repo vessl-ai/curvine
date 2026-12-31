@@ -103,7 +103,12 @@ impl FileStatus {
     pub fn is_expired(&self) -> bool {
         let sp = &self.storage_policy;
         if sp.ttl_action != TtlAction::None && sp.ttl_ms > 0 {
-            LocalTime::mills() as i64 > self.mtime.saturating_add(sp.ttl_ms)
+            let start = if !self.is_dir && sp.ttl_action == TtlAction::Free {
+                self.mtime.max(self.atime)
+            } else {
+                self.mtime
+            };
+            LocalTime::mills() as i64 > start.saturating_add(sp.ttl_ms)
         } else {
             false
         }

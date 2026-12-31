@@ -165,7 +165,24 @@ pub enum InodeView {
     FileEntry(Box<NamedEntry>) = 3,
 }
 
+pub const INTERNAL_UFS_OP_ID: &str = "\0curvine.ufs_op_id";
+
 impl InodeView {
+    pub fn last_ufs_op_id(&self) -> u64 {
+        self.x_attr()
+            .ok()
+            .and_then(|attrs| attrs.get(INTERNAL_UFS_OP_ID))
+            .and_then(|bytes| bytes.as_slice().try_into().ok())
+            .map(u64::from_le_bytes)
+            .unwrap_or_default()
+    }
+
+    pub fn set_last_ufs_op_id(&mut self, op_id: u64) -> CommonResult<()> {
+        self.x_attr_mut()?
+            .insert(INTERNAL_UFS_OP_ID.to_string(), op_id.to_le_bytes().to_vec());
+        Ok(())
+    }
+
     /// Copy an inode for persistence; directory edges are stored separately.
     /// Its children are empty: adopt the live children before it replaces the live directory.
     pub(crate) fn clone_metadata(&self) -> Self {
@@ -491,7 +508,12 @@ impl InodeView {
             return Ok(None);
         }
         if sp.ttl_ms > 0 && sp.ttl_action != TtlAction::None {
-            Ok(Some(self.mtime().saturating_add(sp.ttl_ms)))
+            let start = if matches!(self, File(_)) && sp.ttl_action == TtlAction::Free {
+                self.mtime().max(self.atime())
+            } else {
+                self.mtime()
+            };
+            Ok(Some(start.saturating_add(sp.ttl_ms)))
         } else {
             Ok(None)
         }
@@ -611,7 +633,11 @@ impl InodeView {
                     file_type: f.file_type,
                     x_attr: f.features.x_attr.clone(),
                     storage_policy: f.storage_policy.clone(),
-                    etag: None,
+                    etag: if f.ufs_exists() {
+                        f.ufs_ack().and_then(|a| a.etag)
+                    } else {
+                        None
+                    },
                     owner: acl.owner.to_owned(),
                     group: acl.group.to_owned(),
                     mode: acl.mode,

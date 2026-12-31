@@ -38,6 +38,9 @@ mod full_block_report;
 
 mod follower_block_report;
 
+mod free_verifier;
+pub(crate) use self::free_verifier::FreeVerifier;
+
 mod master_filesystem;
 pub(crate) use self::master_filesystem::BlockInodeState;
 pub use self::master_filesystem::{

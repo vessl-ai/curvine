@@ -197,6 +197,7 @@ pub struct MasterMetrics {
     pub(crate) journal_term: Gauge,
     pub(crate) journal_applied: Gauge,
     pub(crate) journal_ufs_applied: Gauge,
+    pub(crate) free_s3_repair_count: Counter,
 
     pub(crate) journal_ufs: GaugeVec,
 
@@ -494,6 +495,10 @@ impl MasterMetrics {
             ttl_skipped_inodes: m::new_counter(
                 "ttl_skipped_inodes",
                 "Total number of inodes skipped while updating TTL buckets",
+            )?,
+            free_s3_repair_count: m::new_counter(
+                "free_s3_repair_count",
+                "S3 objects re-exported by guarded free",
             )?,
             fs_dir_stalled: m::new_gauge(
                 "fs_dir_stalled",

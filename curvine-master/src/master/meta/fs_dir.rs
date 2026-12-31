@@ -27,13 +27,16 @@ use curvine_error::FsResult;
 use curvine_error::{MAX_FILE_BLOCKS, MAX_FILE_SIZE};
 use curvine_model::{
     BlockLocation, CommitBlock, CreateFileOpts, ExtendedBlock, FileAllocOpts, FileLock, FileStatus,
-    FreeResult, LeaderSnapshotInfo, ListOptions, ListResult, MkdirOpts, MountInfo, RenameFlags,
-    SetAttrOpts, TrashEntry, TtlAction, WorkerAddress, INTERNAL_CTIME_XATTR, TRANSFER_TEMP_XATTR,
+    FileType, FreeResult, LeaderSnapshotInfo, ListOptions, ListResult, MkdirOpts, MountInfo,
+    RenameFlags, SetAttrOpts, TrashEntry, TtlAction, WorkerAddress, INTERNAL_CTIME_XATTR,
+    TRANSFER_TEMP_XATTR,
 };
+use curvine_raft::proto::raft::AppliedIndex;
 use curvine_runtime::common::{LocalTime, TimeSpent};
 use curvine_runtime::sync::AtomicCounter;
 use log::{debug, info, warn};
-use std::collections::{HashMap, HashSet, LinkedList};
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet, LinkedList, VecDeque};
 use std::mem;
 use std::sync::Arc;
 
@@ -47,10 +50,13 @@ pub struct FsDir {
     pub(crate) journal_writer: Arc<JournalWriter>,
     pub(crate) evictor: Arc<dyn Evictor>,
     pub(crate) op_id: AtomicCounter,
+    committed_ufs_applied: AppliedIndex,
     /// Bumped whenever a snapshot restore replaces the in-memory tree. A
     /// journal batch carries the value it saw while its handler mutated the
     /// tree; the leader skips replaying it only while this is unchanged.
     preapply_epoch: AtomicCounter,
+    /// Free repairs share the journal replayer's ordering with deletes.
+    pub(crate) free_repair_queue: Arc<Mutex<VecDeque<(i64, u64)>>>,
     /// Width of the `/.Trash/<checkpoint>` directories new entries land in.
     pub(crate) trash_checkpoint_ms: i64,
 }
@@ -148,7 +154,9 @@ impl FsDir {
             journal_writer,
             evictor,
             op_id: AtomicCounter::new(0),
+            committed_ufs_applied: AppliedIndex::default(),
             preapply_epoch: AtomicCounter::new(0),
+            free_repair_queue: Default::default(),
             trash_checkpoint_ms: conf
                 .master
                 .trash_checkpoint_interval_ms()
@@ -239,6 +247,25 @@ impl FsDir {
         if op_id > self.op_id.get() {
             self.op_id.set(op_id);
         }
+    }
+
+    pub(crate) fn commit_ufs_applied(&mut self, mut marker: AppliedIndex) {
+        if marker.index > self.committed_ufs_applied.index {
+            marker.op_id = marker.op_id.max(self.committed_ufs_applied.op_id);
+            self.committed_ufs_applied = marker;
+        }
+    }
+
+    pub(crate) fn reset_ufs_applied(&mut self, marker: AppliedIndex) {
+        self.committed_ufs_applied = marker;
+    }
+
+    pub(crate) fn committed_ufs_marker(&self) -> AppliedIndex {
+        self.committed_ufs_applied.clone()
+    }
+
+    pub fn committed_ufs_applied(&self) -> u64 {
+        self.committed_ufs_applied.op_id
     }
 
     /// Metadata-restore epoch. It only advances when a snapshot restore
@@ -553,13 +580,13 @@ impl FsDir {
 
     pub fn needs_cache_refill(&self, inode: &InodeView) -> FsResult<bool> {
         match inode {
-            InodeView::File(file) => Ok(file.ufs_only()),
+            InodeView::File(file) => Ok(file.file_type == FileType::File && file.ufs_only()),
             InodeView::FileEntry(entry) => {
                 let Some(inode) = self.store.get_inode(entry.id, None)? else {
                     return Ok(false);
                 };
                 match inode.as_file_ref() {
-                    Ok(file) => Ok(file.ufs_only()),
+                    Ok(file) => Ok(file.file_type == FileType::File && file.ufs_only()),
                     Err(_) => Ok(false),
                 }
             }
@@ -668,7 +695,14 @@ impl FsDir {
         } else {
             None
         };
-        let res = self.unprotected_rename(src_inp, dst_inp, op_ms, flags, exchange_pre_swap_ids)?;
+        let res = self.unprotected_rename(
+            src_inp,
+            dst_inp,
+            op_ms,
+            self.op_id.get() + 1,
+            flags,
+            exchange_pre_swap_ids,
+        )?;
         self.journal_writer.log_rename(
             self,
             src_inp.canonical_path(),
@@ -685,6 +719,7 @@ impl FsDir {
         src_inp: &InodePath,
         dst_inp: &InodePath,
         mtime: i64,
+        op_id: u64,
         flags: RenameFlags,
         exchange_pre_swap_ids: Option<(i64, i64)>,
     ) -> FsResult<Option<DeleteResult>> {
@@ -709,7 +744,8 @@ impl FsDir {
             if let Some(dst) = dst_inp.get_last_inode() {
                 let old = dst.as_file_ref()?;
                 let expected = dst.to_file_status(dst_inp.path())?.refill_token();
-                if !old.ufs_only()
+                if old.file_type != FileType::File
+                    || !old.ufs_only()
                     || !old.is_complete()
                     || !file.is_complete()
                     || file.len != old.len
@@ -728,7 +764,16 @@ impl FsDir {
             } else if token.as_deref() != Some(&[1]) {
                 // Only a load of an external object can introduce a new name.
                 return Err(FsError::file_not_found(dst_inp.path()));
+            } else {
+                // Bind a retry of the final SetAttr to the generation actually
+                // published, including any positioned writes during staging.
+                file.features.x_attr.insert(
+                    TRANSFER_TEMP_XATTR.into(),
+                    src_inode.to_file_status(src_inp.path())?.refill_token(),
+                );
             }
+        } else {
+            new_inode.set_last_ufs_op_id(op_id)?;
         }
 
         let del_res = if let Some(dst_inode) = dst_inp.get_last_inode() {
@@ -1152,6 +1197,7 @@ impl FsDir {
         // After `complete` validated the length, so a rejected request keeps
         // the block. The journaled CompleteFile entry carries the shrunk list.
         let released = release_block_id.and_then(|v| file.release_unwritten_block(v));
+        inode.set_last_ufs_op_id(self.op_id.get() + 1)?;
 
         // Only apply set_attr_opts on real complete/close, not on flush.
         // Flush semantics should remain narrow (durability only).
@@ -1377,6 +1423,7 @@ impl FsDir {
         self.store.reset()?;
         self.inode_id = InodeId::new();
         self.op_id.set(0);
+        self.reset_ufs_applied(AppliedIndex::default());
         Ok(())
     }
 
@@ -1894,6 +1941,7 @@ impl FsDir {
         let writers_before = file.writer_clients();
         file.complete(file.len, &[], "", true)?;
         file.advance_content_version();
+        inode.set_last_ufs_op_id(self.op_id.get() + 1)?;
         let mut del_res = DeleteResult::new();
         for meta in del_blocks {
             // Listed even with no location.
@@ -2033,6 +2081,15 @@ impl FsDir {
     /// touch another client's marker. Uses the reopen apply path so the client
     /// ownership index is reconciled in exactly one place.
     pub fn release_writer(&mut self, ino: i64, client: &str) -> FsResult<bool> {
+        self.release_writer_at(ino, client, self.op_id.get() + 1)
+    }
+
+    pub(crate) fn release_writer_at(
+        &mut self,
+        ino: i64,
+        client: &str,
+        op_id: u64,
+    ) -> FsResult<bool> {
         let Some(mut inode) = self.store.get_inode(ino, None)? else {
             // The inode is gone; nothing to release. The reaper drops the stale
             // index hint itself.
@@ -2051,6 +2108,7 @@ impl FsDir {
             return Ok(false);
         }
 
+        inode.set_last_ufs_op_id(op_id)?;
         self.store.apply_reopen_file(&inode, &writers_before)?;
         Ok(true)
     }

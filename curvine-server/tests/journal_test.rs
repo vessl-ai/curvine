@@ -601,6 +601,10 @@ fn test_journal_replay_consistency_between_leader_and_follower() -> CommonResult
     conf.change_test_meta_dir("meta-js1");
     let journal_system = JournalSystem::from_conf(&conf)?;
     let fs_leader = MasterFilesystem::with_js(&conf, &journal_system);
+    // This fixture drives replay manually without starting a Raft election.
+    fs_leader
+        .master_monitor
+        .set_role_for_test(RoleState::Leader);
     let mnt_mgr1 = journal_system.mount_manager();
     fs_leader.add_test_worker(worker.clone());
 
@@ -1004,6 +1008,7 @@ fn test_ufs_loader_mkdir_recreates_missing_ufs_parent() -> CommonResult<()> {
 
     let journal_system = JournalSystem::from_conf(&conf)?;
     let fs = MasterFilesystem::with_js(&conf, &journal_system);
+    fs.master_monitor.set_role_for_test(RoleState::Leader);
     let mount_manager = journal_system.mount_manager();
 
     let ufs_dir = std::env::temp_dir().join(format!(
@@ -1369,6 +1374,7 @@ fn test_master_restart_with_snapshot_recovery() -> CommonResult<()> {
     let fs = MasterFilesystem::with_js(&conf, &js);
     let mnt_mgr = js.mount_manager();
     fs.add_test_worker(worker.clone());
+    fs.master_monitor.set_role_for_test(RoleState::Leader);
 
     fs.mkdir("/a", false)?;
     run_mnt(mnt_mgr.clone())?;
@@ -1452,6 +1458,7 @@ fn test_apply_snapshot_refuses_empty_over_populated_files() -> CommonResult<()> 
     let rt = AsyncRuntime::single();
 
     // Directories are metadata too and must not be replaced by an empty checkpoint.
+    fs.master_monitor.set_role_for_test(RoleState::Leader);
     fs.mkdir("/only-dirs/nested", true)?;
     let (dir_count, file_count) = fs.get_file_counts();
     assert!(

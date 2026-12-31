@@ -33,7 +33,7 @@ use std::sync::Arc;
 // Control task type
 enum WriterTask {
     Flush(CallSender<i8>),
-    Complete((bool, Option<SetAttrOpts>, CallSender<i8>)),
+    Complete(Box<(bool, Option<SetAttrOpts>, CallSender<i8>)>),
     Cancel(CallSender<FsResult<()>>),
     Seek((i64, CallSender<i8>)),
     Resize((FileAllocOpts, CallSender<FileBlocks>)),
@@ -184,7 +184,7 @@ impl BufferChannel {
         let fun = async {
             let (tx, rx) = CallChannel::channel();
             self.task_sender
-                .send(WriterTask::Complete((false, opts, tx)))
+                .send(WriterTask::Complete(Box::new((false, opts, tx))))
                 .await?;
             rx.receive().await?;
             Ok::<(), IOError>(())
@@ -393,7 +393,8 @@ impl FsWriterBuffer {
                         cx.send(1)?;
                     }
 
-                    WriterTask::Complete((_, opts, tx)) => {
+                    WriterTask::Complete(data) => {
+                        let (_, opts, tx) = *data;
                         while let Some(chunk) = chunk_receiver.try_recv()? {
                             dispatch_ready(&mut writer, chunk, &mut chunk_receiver, depth).await?;
                         }
@@ -589,7 +590,8 @@ mod tests {
                     WriterTask::Flush(tx) => {
                         let _ = tx.send(1);
                     }
-                    WriterTask::Complete((_, _, tx)) => {
+                    WriterTask::Complete(data) => {
+                        let (_, _, tx) = *data;
                         let _ = tx.send(1);
                     }
                     _ => {}

@@ -29,6 +29,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::Debug;
 
+pub const INTERNAL_UFS_ACK: &str = "\0curvine.ufs_ack";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UfsAck {
+    pub generation: u64,
+    pub len: i64,
+    pub ufs_mtime: i64,
+    pub etag: Option<String>,
+    pub ack_ms: i64,
+    #[serde(default)]
+    pub op_id: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InodeFile {
     pub(crate) id: i64,
@@ -288,9 +301,17 @@ impl InodeFile {
             .unwrap_or_default()
     }
 
+    pub fn ufs_ack(&self) -> Option<UfsAck> {
+        self.features
+            .x_attr
+            .get(INTERNAL_UFS_ACK)
+            .and_then(|bytes| serde_json::from_slice(bytes).ok())
+    }
+
     pub(crate) fn advance_content_version(&mut self) {
         let version = self.content_version();
         let attrs = &mut self.features.x_attr;
+        attrs.remove(INTERNAL_UFS_ACK);
         attrs.insert(
             INTERNAL_CONTENT_VERSION.to_string(),
             (version + 1).to_le_bytes().to_vec(),
@@ -572,7 +593,7 @@ impl InodeFile {
 
     pub fn free(&mut self, mtime: i64) -> bool {
         if self.storage_policy.free() {
-            self.mtime = mtime;
+            // Dropping a replica changes residency, not the file contents.
             self.update_ctime(mtime);
             self.blocks.clear();
             true

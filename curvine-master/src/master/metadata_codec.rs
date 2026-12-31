@@ -76,6 +76,33 @@ mod tests {
     }
 
     #[test]
+    fn replay_preserves_inode_bytes_with_multiple_xattrs() {
+        use crate::master::meta::feature::{DirFeature, FileFeature};
+        use std::collections::BTreeMap;
+
+        let mut file = FileFeature::new();
+        let mut dir = DirFeature::new();
+        for n in (0..16).rev() {
+            let key = format!("user.attr{n}");
+            file.add_attr(&key, [n]);
+            dir.x_attr.insert(key, vec![n]);
+        }
+        // The legacy map decoder accepts the same pairs in any order.
+        let ordered = file.all_attr().iter().collect::<BTreeMap<_, _>>();
+        let prefix = MetadataCodec::encode(&ordered).unwrap();
+        for bytes in [
+            MetadataCodec::encode(&file).unwrap(),
+            MetadataCodec::encode(&dir).unwrap(),
+        ] {
+            assert!(bytes.starts_with(&prefix));
+        }
+        let bytes = MetadataCodec::encode(&file).unwrap();
+        let restored: FileFeature = MetadataCodec::decode(&bytes).unwrap();
+        assert_eq!(restored.all_attr(), file.all_attr());
+        assert_eq!(MetadataCodec::encode(&restored).unwrap(), bytes);
+    }
+
+    #[test]
     fn decode_rejects_newer_schema_version() {
         // Version 2 header with no payload.
         let err = MetadataCodec::decode::<MountInfo>(&[0x82]).unwrap_err();
