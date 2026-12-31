@@ -387,7 +387,16 @@ impl JournalLoader {
             }
 
             if let Err(e) = self.replay_entry(already_applied, &op_entry) {
-                if self.ignore_reply_error {
+                // Skipping a mount change would route subsequent replay to
+                // the wrong store or acknowledge it without doing any I/O.
+                if self.ignore_reply_error
+                    && !matches!(
+                        op_entry,
+                        JournalEntry::Mount(_)
+                            | JournalEntry::BindMount(_)
+                            | JournalEntry::UnMount(_)
+                    )
+                {
                     error!(
                         "skip failed journal replay, entry index={}, term={}, journal={:?}, error={}",
                         entry.index, entry.term, op_entry, e
@@ -818,8 +827,8 @@ impl JournalLoader {
             fs_dir.reset_storage()?;
         }
         *self.fsm_state()? = FsmState::default();
-        // The mount table is derived from the metadata store; rebuild it too.
-        self.mnt_mgr.restore_best_effort();
+        // Do not let replay advance against an incomplete mount table.
+        self.mnt_mgr.restore().map_err(|err| err.to_string())?;
         self.refresh_metrics()?;
         crate::fault_point! {
             sync,
@@ -908,7 +917,7 @@ impl JournalLoader {
         let restore_ms = spend.used_ms();
         spend.reset();
 
-        self.mnt_mgr.restore_best_effort();
+        self.mnt_mgr.restore().map_err(|err| err.to_string())?;
         let mount_ms = spend.used_ms();
 
         // Restore both watermarks as the snapshot recorded them. `ufs_applied`
@@ -2177,6 +2186,36 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn invalid_mount_cannot_advance_replay_even_when_errors_are_ignored() -> FsResult<()> {
+        let (conf, root) = ignore_reply_error_conf("missing-mount-source", true);
+        let js = JournalSystem::from_conf(&conf)?;
+        let loader = js.journal_loader();
+        let mut info = MountOptions::builder()
+            .write_type(WriteType::FsMode)
+            .build()
+            .to_info(2, "/view", "file:///absent");
+        info.bind_of = Some(1);
+        let mut batch = JournalBatch::new(1);
+        batch.push(JournalEntry::BindMount(MountEntry {
+            op_id: 1,
+            rpc_id: 0,
+            info,
+        }));
+        let entry = Entry {
+            index: 1,
+            term: 1,
+            data: batch.encode().unwrap(),
+            ..Default::default()
+        };
+        assert!(loader.apply0(false, false, &entry).is_err());
+        assert_eq!(loader.ufs_loader.replay_range()?, (0, 0));
+        drop(loader);
+        js.shutdown();
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
     // `mount` journals the creation of the mount point right before the mount
     // itself, so the replayer meets that mkdir with the mount already in the
     // table. It must not be sent to the UFS: there it names the UFS root, and
@@ -2215,6 +2254,10 @@ mod tests {
             info,
         }))?;
 
+        let restored = crate::master::mount::MountTable::new(js.fs().fs_dir.clone());
+        assert!(!restored.has_fs_mode_mount());
+        restored.restore()?;
+        assert!(restored.has_fs_mode_mount());
         rt.block_on(loader.ufs_loader.apply_entry(&mount_point))?;
         assert!(
             !ufs_root.exists(),

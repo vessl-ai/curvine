@@ -355,6 +355,8 @@ impl MountTable {
             }
         }
 
+        // Dropping the write guard rebuilds all indexes, including the
+        // fs_mode count, before publishing this snapshot to replay.
         *self.write_inner()? = restored;
         Ok(())
     }
