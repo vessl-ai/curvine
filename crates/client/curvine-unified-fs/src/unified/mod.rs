@@ -228,10 +228,11 @@ impl UnifiedReader {
     }
 
     /// Pin subsequent reads to an observed ETag on OpenDAL-backed readers.
-    pub fn with_if_match(mut self, etag: Option<String>) -> Self {
+    pub fn with_if_match(self, _etag: Option<String>) -> Self {
         #[cfg(feature = "opendal")]
-        if let Self::Opendal(reader) = &mut self {
-            reader.if_match = etag;
+        if let Self::Opendal(mut reader) = self {
+            reader.if_match = _etag;
+            return Self::Opendal(reader);
         }
         self
     }
