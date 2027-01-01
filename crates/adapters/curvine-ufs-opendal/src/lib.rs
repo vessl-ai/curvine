@@ -34,6 +34,8 @@ use opendal::{
 };
 use std::collections::HashMap;
 use std::pin::Pin;
+#[cfg(feature = "opendal-s3")]
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::error::Elapsed;
 
@@ -239,7 +241,7 @@ fn opendal_io_error(
 /// Kept separate from the builder wiring so the mapping can be unit-tested: which builder calls an
 /// operator is only observable through a signed request, which a unit test cannot see.
 #[cfg(feature = "opendal-s3")]
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq, Clone)]
 pub(crate) struct S3OperatorSettings {
     pub endpoint: Option<String>,
     pub region: Option<String>,
@@ -431,6 +433,7 @@ pub struct OpendalReader {
     byte_stream: Option<opendal::FuturesBytesStream>,
     status: FileStatus,
     read_policy: ReadPolicy,
+    pub if_match: Option<String>,
     /// Hard upper bound for one chunk fetch, including opendal's own retries.
     operation_timeout: Duration,
 }
@@ -451,10 +454,12 @@ impl OpendalReader {
                 .saturating_add(self.chunk_size as u64)
                 .min(self.length as u64);
 
-            let data = self
-                .operator
-                .read_with(&self.object_path)
-                .range(start..end)
+            let request = self.operator.read_with(&self.object_path).range(start..end);
+            let request = match &self.if_match {
+                Some(tag) => request.if_match(tag),
+                None => request,
+            };
+            let data = request
                 .await
                 .map_err(|e| opendal_error("Failed to read random range", &self.object_path, e))?
                 .to_bytes();
@@ -474,10 +479,16 @@ impl OpendalReader {
         }
 
         if self.byte_stream.is_none() {
-            let reader = read_metrics::for_stream(&self.operator, self.read_source)
+            let stream_operator = read_metrics::for_stream(&self.operator, self.read_source);
+            let reader = stream_operator
                 .reader_with(&self.object_path)
                 .chunk(self.chunk_size)
-                .concurrent(self.concurrent)
+                .concurrent(self.concurrent);
+            let reader = match &self.if_match {
+                Some(tag) => reader.if_match(tag),
+                None => reader,
+            };
+            let reader = reader
                 .await
                 .map_err(|e| opendal_error("Failed to create reader", &self.object_path, e))?;
 
@@ -592,6 +603,8 @@ pub struct OpendalWriter {
     writer: Option<opendal::Writer>,
     publish_empty_on_complete: bool,
     create_only: bool,
+    #[cfg(feature = "opendal-s3")]
+    expected_etag: Option<String>,
     /// Hard upper bound for one chunk upload or abort, including opendal's own
     /// retries.
     operation_timeout: Duration,
@@ -776,13 +789,20 @@ impl Writer for OpendalWriter {
                 "complete",
                 &object_path,
                 async {
-                    writer.close().await.map(|_| ()).map_err(|e| {
+                    let close = writer.close();
+                    #[cfg(feature = "opendal-s3")]
+                    let close = s3_create_only::EXPECTED.scope(self.expected_etag.take(), close);
+                    let metadata = close.await.map_err(|e| {
                         if create_only && e.kind() == ErrorKind::ConditionNotMatch {
                             FsError::file_exists(&object_path)
                         } else {
                             opendal_error("Failed to close writer", &object_path, e)
                         }
-                    })
+                    })?;
+                    // The transfer worker compares this receipt with the very
+                    // same stat it will acknowledge, not a separate sample.
+                    self.status.etag = metadata.etag().map(str::to_owned);
+                    Ok(())
                 },
             )
             .await;
@@ -817,6 +837,8 @@ impl Writer for OpendalWriter {
 pub struct OpendalFileSystem {
     operator: Operator,
     create_only_operator: Option<Operator>,
+    #[cfg(feature = "opendal-s3")]
+    replay: Option<s3_create_only::Replay>,
     scheme: String,
     bucket_or_container: String,
     /// Per-object Range size (bytes), configured through OpendalConf.
@@ -906,6 +928,8 @@ impl OpendalFileSystem {
             .map_err(|e| FsError::common(format!("Failed to parse OpenDAL config: {}", e)))?;
         #[cfg(feature = "opendal-s3")]
         let mut create_only_operator = None;
+        #[cfg(feature = "opendal-s3")]
+        let mut replay = None;
         #[cfg(not(feature = "opendal-s3"))]
         let create_only_operator = None;
         let operator = match scheme {
@@ -988,9 +1012,11 @@ impl OpendalFileSystem {
                 // empty token, gets the same page back, and loops forever (mount/list hangs).
                 // Setting `s3.list_objects_version=v1` switches to ListObjects v1, whose lister
                 // falls back to using the last object key as the marker and advances correctly.
+                let settings = S3OperatorSettings::from_conf(&conf)?;
                 let build = || -> FsResult<Operator> {
-                    let settings = S3OperatorSettings::from_conf(&conf)?;
-                    let builder = settings.apply(S3::default().bucket(&bucket_or_container));
+                    let builder = settings
+                        .clone()
+                        .apply(S3::default().bucket(&bucket_or_container));
                     Ok(Operator::new(builder)
                         .map_err(|e| {
                             FsError::common(format!("Failed to create S3 operator: {}", e))
@@ -998,10 +1024,20 @@ impl OpendalFileSystem {
                         .finish())
                 };
                 let base_op = http_metrics::instrument(build()?);
-                create_only_operator = Some(Self::add_stability_layers(
-                    s3_create_only::layer(build()?, &base_op),
-                    &conf,
-                )?);
+                let create_only = s3_create_only::layer(
+                    build()?,
+                    &base_op,
+                    false,
+                    Arc::new(s3_create_only::State::new()),
+                );
+                create_only_operator = Some(Self::add_stability_layers(create_only, &conf)?);
+                let state = Arc::new(s3_create_only::State::new());
+                let deletes = s3_create_only::layer(build()?, &base_op, true, state.clone());
+                replay = Some(s3_create_only::Replay {
+                    writes: Self::add_stability_layers(deletes.clone(), &conf)?,
+                    deletes,
+                    state,
+                });
                 Self::add_stability_layers(base_op, &conf)?
             }
 
@@ -1081,6 +1117,8 @@ impl OpendalFileSystem {
         Ok(Self {
             operator,
             create_only_operator,
+            #[cfg(feature = "opendal-s3")]
+            replay,
             scheme: scheme.to_string(),
             bucket_or_container,
             read_chunk_size: opendal_conf.read_chunk_size,
@@ -1328,6 +1366,7 @@ impl OpendalFileSystem {
             block_size: 4 * 1024 * 1024,
             mode: 0o777,
             storage_policy: StoragePolicy::new_ufs(),
+            etag: metadata.etag().map(str::to_owned),
             ..Default::default()
         }
     }
@@ -1364,6 +1403,79 @@ impl OpendalFileSystem {
         Ok(metadata.map(|m| Self::read_status(path, &m)))
     }
 
+    #[cfg(feature = "opendal-s3")]
+    fn replay(&self) -> FsResult<&s3_create_only::Replay> {
+        self.replay
+            .as_ref()
+            .ok_or_else(|| FsError::unsupported("S3 conditional requests are unavailable"))
+    }
+
+    pub async fn stat_exact_etag(&self, path: &Path, marker: bool) -> FsResult<Option<String>> {
+        if !marker {
+            let object = self.get_object_path(path)?;
+            return Ok(self
+                .get_object_status(&object)
+                .await?
+                .and_then(|m| m.etag().map(str::to_owned)));
+        }
+        let dir = self.get_dir_path(path)?;
+        self.with_deadline("stat-marker", &dir, async {
+            let opts = opendal::options::ListOptions {
+                limit: Some(1),
+                ..Default::default()
+            };
+            let mut list = self
+                .operator
+                .lister_options(&dir, opts)
+                .await
+                .map_err(|e| opendal_error("Failed to stat exact directory marker", &dir, e))?;
+            let entry = list
+                .try_next()
+                .await
+                .map_err(|e| opendal_error("Failed to stat exact directory marker", &dir, e))?;
+            Ok(entry.and_then(|entry| {
+                if entry.path() == dir {
+                    entry.metadata().etag().map(str::to_owned)
+                } else {
+                    None
+                }
+            }))
+        })
+        .await
+    }
+
+    #[cfg(not(feature = "opendal-s3"))]
+    pub async fn delete_if_match(&self, _: &Path, _: bool, _: Option<String>) -> FsResult<()> {
+        Err(FsError::unsupported(
+            "S3 conditional deletes are unavailable",
+        ))
+    }
+
+    /// The caller checked namespace ownership after observing this ETag.
+    #[cfg(feature = "opendal-s3")]
+    pub async fn delete_if_match(
+        &self,
+        path: &Path,
+        marker: bool,
+        etag: Option<String>,
+    ) -> FsResult<()> {
+        let object = if marker {
+            self.get_dir_path(path)?
+        } else {
+            self.get_object_path(path)?
+        };
+        let etag = etag.ok_or_else(|| FsError::common("missing S3 delete ETag"))?;
+        // No OpenDAL RetryLayer: every retry must first check the live owner.
+        let operator = &self.replay()?.deletes;
+        self.with_deadline("delete", &object, async {
+            s3_create_only::EXPECTED
+                .scope(Some(etag), operator.delete(&object))
+                .await
+                .map_err(|e| opendal_error("Failed to delete file", &object, e))
+        })
+        .await
+    }
+
     async fn create_writer(
         &self,
         path: &Path,
@@ -1372,7 +1484,10 @@ impl OpendalFileSystem {
     ) -> FsResult<OpendalWriter> {
         let object_path = self.get_object_path(path)?;
 
-        let exist = self.get_object_status(&object_path).await?.is_some();
+        let metadata = self.get_object_status(&object_path).await?;
+        let exist = metadata.is_some();
+        #[cfg(feature = "opendal-s3")]
+        let expected_etag = metadata.and_then(|m| m.etag().map(str::to_owned));
 
         if exist && !overwrite {
             return err_ext!(FsError::file_exists(path.full_path()));
@@ -1397,12 +1512,27 @@ impl OpendalFileSystem {
             self.create_only_operator
                 .as_ref()
                 .ok_or_else(|| FsError::unsupported("S3 conditional writes are unavailable"))?
+                .clone()
+        } else if publish_empty_on_complete {
+            #[cfg(feature = "opendal-s3")]
+            {
+                let replay = self.replay()?;
+                if replay.state.is_disabled() {
+                    self.operator.clone()
+                } else {
+                    replay.writes.clone()
+                }
+            }
+            #[cfg(not(feature = "opendal-s3"))]
+            return Err(FsError::unsupported(
+                "S3 conditional writes are unavailable",
+            ));
         } else {
-            &self.operator
+            self.operator.clone()
         };
         let status = Self::write_status(path);
         Ok(OpendalWriter {
-            operator: operator.clone(),
+            operator,
             path: path.clone(),
             object_path,
             status,
@@ -1414,6 +1544,8 @@ impl OpendalFileSystem {
             writer: None,
             publish_empty_on_complete,
             create_only,
+            #[cfg(feature = "opendal-s3")]
+            expected_etag,
             operation_timeout: self.operation_timeout,
             commit_timeout: self.commit_timeout,
             failed: None,
@@ -1488,6 +1620,8 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
                         writer: None,
                         publish_empty_on_complete: false,
                         create_only: false,
+                        #[cfg(feature = "opendal-s3")]
+                        expected_etag: None,
                         operation_timeout: self.operation_timeout,
                         commit_timeout: self.commit_timeout,
                         failed: None,
@@ -1534,6 +1668,7 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
             byte_stream: None,
             status,
             read_policy: ReadPolicy::Sequential,
+            if_match: None,
             operation_timeout: self.operation_timeout,
         })
     }
@@ -1843,6 +1978,8 @@ mod range_read_tests {
                 let fs = OpendalFileSystem {
                     operator: operator.clone(),
                     create_only_operator: None,
+                    #[cfg(feature = "opendal-s3")]
+                    replay: None,
                     scheme: scheme.to_string(),
                     bucket_or_container: String::new(),
                     read_chunk_size: chunk_size,
@@ -1959,6 +2096,8 @@ mod delete_tests {
                 list_idle_timeout: Duration::from_secs(30),
                 commit_timeout: Duration::from_secs(30),
                 create_only_operator: None,
+                #[cfg(feature = "opendal-s3")]
+                replay: None,
             };
 
             let empty = Path::new("file:///empty").unwrap();
@@ -2188,6 +2327,8 @@ mod deadline_tests {
                 list_idle_timeout: Duration::from_secs(30),
                 commit_timeout: Duration::from_secs(30),
                 create_only_operator: None,
+                #[cfg(feature = "opendal-s3")]
+                replay: None,
             };
 
             let path = Path::new("file:///").unwrap();

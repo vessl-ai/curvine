@@ -32,7 +32,7 @@ use crate::master::mount::MountTable;
 
 use crate::master::fs::state::{monotonic_ms, ClientSession, SessionHeartbeat, SessionMap};
 use crate::master::fs::worker_manager::{SettleEntry, WorkerManager};
-use crate::master::fs::{DeleteResult, PurgeStop};
+use crate::master::fs::{DeleteResult, FreeVerifier, PurgeStop};
 use crate::master::meta::store::OwnerKind;
 use crate::master::replication::master_replication_handler::MasterReplicationHandler;
 use crate::master::{Master, MasterMonitor, SyncFsDir, SyncSessionMap, SyncWorkerManager};
@@ -40,6 +40,7 @@ use curvine_config::{ClusterConf, MasterConf};
 use curvine_core_error::{err_box, err_ext, try_option, CommonResult};
 use curvine_error::FsError;
 use curvine_error::FsResult;
+use curvine_fs_api::Path;
 use curvine_model::*;
 use curvine_raft::raft::{FollowerReadRefusal, FollowerReadinessSnapshot, RoleState};
 use curvine_runtime::common::LocalTime;
@@ -52,7 +53,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(test)]
 use std::sync::mpsc;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 #[cfg(test)]
 use std::time::Instant;
@@ -147,6 +148,15 @@ fn report_under_replicated_commits(
     }
 }
 
+/// All fields must still match under the namespace lock after the S3 HEAD.
+#[derive(PartialEq)]
+struct FreeProof {
+    op_id: u64,
+    epoch: u64,
+    term: u64,
+    ack: crate::master::meta::inode::UfsAck,
+}
+
 #[derive(Default)]
 pub struct CompleteFileOptions {
     pub only_flush: bool,
@@ -167,6 +177,9 @@ pub struct MasterFilesystem {
     /// Leader-local client session leases (not journaled).
     pub session_map: SyncSessionMap,
     pub conf: Arc<MasterConf>,
+    cluster_conf: Arc<ClusterConf>,
+    free_verifier: Arc<OnceLock<FreeVerifier>>,
+    free_repairs: Arc<Mutex<HashMap<(i64, u64), i64>>>,
     full_report_tracker: FullReportTracker,
     follower_full_report_tracker: FullReportTracker,
     follower_block_report_state: FollowerBlockReportState,
@@ -385,6 +398,28 @@ impl MasterFilesystem {
     // Max lost-worker block ids inspected under a single fs_dir write lock.
     const LOST_WORKER_INVALIDATION_CHUNK: usize = Self::BLOCK_REPORT_WRITE_CHUNK;
 
+    fn s3_fs_mode_mount_info(&self, path: &str) -> FsResult<Option<curvine_model::MountInfo>> {
+        let Some(id) = self.mount_table.covering_mount_id(path)? else {
+            return Ok(None);
+        };
+        let info = self.mount_table.get_mount_info_by_id(id)?;
+        if !info.is_fs_mode() || !info.ufs_path.starts_with("s3") {
+            return Ok(None);
+        }
+        Ok(Some(info))
+    }
+
+    fn is_s3_fs_mode_mount(&self, path: &str) -> FsResult<bool> {
+        Ok(self.s3_fs_mode_mount_info(path)?.is_some())
+    }
+
+    fn has_s3_fs_mode_mount_in(&self, path: &str) -> FsResult<bool> {
+        Ok(self.mount_table.get_mount_table()?.iter().any(|info| {
+            (Path::has_prefix(&info.cv_path, path) || Path::has_prefix(path, &info.cv_path))
+                && self.is_s3_fs_mode_mount(&info.cv_path).unwrap_or(false)
+        }))
+    }
+
     fn validate_alloc_capacity(
         current_len: i64,
         replicas: u8,
@@ -425,6 +460,9 @@ impl MasterFilesystem {
             master_monitor,
             session_map: ArcRwLock::new(SessionMap::new(conf.master.client_session_timeout_ms())),
             conf: Arc::new(conf.master.clone()),
+            cluster_conf: Arc::new(conf.clone()),
+            free_verifier: Default::default(),
+            free_repairs: Default::default(),
             full_report_tracker: Default::default(),
             follower_full_report_tracker: FullReportTracker::with_inventory_limit(
                 FOLLOWER_FULL_REPORT_INVENTORY_LIMIT,
@@ -466,6 +504,9 @@ impl MasterFilesystem {
             // master must see one set of client sessions.
             session_map: js.fs().session_map.clone(),
             conf: Arc::new(conf.master.clone()),
+            cluster_conf: js.fs().cluster_conf,
+            free_verifier: js.fs().free_verifier,
+            free_repairs: js.fs().free_repairs,
             full_report_tracker: Default::default(),
             follower_full_report_tracker: FullReportTracker::with_inventory_limit(
                 FOLLOWER_FULL_REPORT_INVENTORY_LIMIT,
@@ -1075,7 +1116,187 @@ impl MasterFilesystem {
         Ok(res)
     }
 
+    fn free_grace_ms(&self) -> u64 {
+        let copy_timeout = curvine_runtime::common::DurationUnit::from_str(
+            &self.cluster_conf.journal.ufs_copy_timeout,
+        )
+        .map(|unit| unit.as_millis())
+        .unwrap_or(20 * 60 * 1000);
+        self.conf.free_verification_grace_ms().max(copy_timeout)
+    }
+
+    fn free_verifier(&self) -> FsResult<&FreeVerifier> {
+        if let Some(verifier) = self.free_verifier.get() {
+            return Ok(verifier);
+        }
+        let verifier = FreeVerifier::new(&self.cluster_conf)?;
+        Ok(self.free_verifier.get_or_init(|| verifier))
+    }
+
+    fn gather_free_candidates(
+        result: &mut Vec<(String, i64)>,
+        path: String,
+        inode: &InodePtr,
+        recursive: bool,
+    ) {
+        match inode.as_ref() {
+            InodeView::File(file) => result.push((path, file.id)),
+            InodeView::FileEntry(entry) => result.push((path, entry.id)),
+            InodeView::Dir(dir) => {
+                if recursive {
+                    for child in dir.children_iter() {
+                        let path = child_snapshot_path(&path, child.name());
+                        Self::gather_free_candidates(
+                            result,
+                            path,
+                            &InodePtr::from_ref(child),
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn free_proof(&self, dir: &FsDir, inp: &InodePath) -> FsResult<Option<FreeProof>> {
+        let inode = inp
+            .get_last_inode()
+            .ok_or_else(|| FsError::file_not_found(inp.path()))?;
+        let file = inode.as_file_ref()?;
+        if file.file_type != FileType::File
+            || !file.is_complete()
+            || !file.storage_policy.both_exists()
+            || file.nlink() != 1
+        {
+            return Ok(None);
+        }
+        // A local replay watermark is not durable. Require the replicated
+        // marker through this file and every directory move affecting its key.
+        let op_id = inp
+            .inodes
+            .iter()
+            .map(|i| i.last_ufs_op_id())
+            .max()
+            .unwrap_or_default();
+        if dir.committed_ufs_applied() < op_id {
+            return Ok(None);
+        }
+        let ack = file
+            .ufs_ack()
+            .ok_or_else(|| FsError::in_progress_msg("S3 upload has not been acknowledged"))?;
+        if ack.generation != file.content_version()
+            || ack.len != file.len
+            || ack.ufs_mtime != file.storage_policy.ufs_mtime
+            || ack.op_id < inode.last_ufs_op_id()
+        {
+            return Ok(None);
+        }
+        if (LocalTime::mills() as i64).saturating_sub(ack.ack_ms) < self.free_grace_ms() as i64 {
+            return Err(FsError::in_progress_msg(
+                "S3 upload is still within its grace period",
+            ));
+        }
+        Ok(Some(FreeProof {
+            op_id,
+            epoch: dir.preapply_epoch(),
+            term: self.master_monitor.term(),
+            ack,
+        }))
+    }
+
+    fn free_one(&self, path: &str, id: i64, retry_pending: bool) -> FsResult<FreeResult> {
+        let pending = || {
+            if retry_pending {
+                Err(FsError::in_progress_msg(
+                    "S3 upload verification is pending",
+                ))
+            } else {
+                Ok(FreeResult::default())
+            }
+        };
+        let (info, proof) = {
+            let mut dir = self.fs_dir.write();
+            self.check_mount_write(path)?;
+            let inp = self.resolve_path(&dir, path)?;
+            if !inp.get_last_inode().is_some_and(|i| i.id() == id) {
+                return pending();
+            }
+            let Some(info) = self.s3_fs_mode_mount_info(inp.canonical_path())? else {
+                return dir.free(&inp, false);
+            };
+            if inp
+                .get_last_inode()
+                .is_some_and(|i| i.as_file_ref().is_ok_and(|f| f.ufs_only()))
+            {
+                return Ok(FreeResult::default());
+            }
+            let Some(proof) = self.free_proof(&dir, &inp)? else {
+                return pending();
+            };
+            (info, proof)
+        };
+        let verifier = self.free_verifier()?;
+        let mnt = verifier.get_mnt(&info)?;
+        let source = Path::from_str(path)?;
+        let matches = verifier.matches_ack(&source, &mnt, &proof.ack)?;
+        {
+            let mut dir = self.fs_dir.write();
+            self.master_monitor.check_serving()?;
+            self.check_mount_write(path)?;
+            let inp = self.resolve_path(&dir, path)?;
+            if !inp.get_last_inode().is_some_and(|i| i.id() == id)
+                || self.mount_table.covering_mount_id(inp.canonical_path())? != Some(info.mount_id)
+                || self.free_proof(&dir, &inp)?.as_ref() != Some(&proof)
+            {
+                return pending();
+            }
+            if matches {
+                return dir.free(&inp, false);
+            }
+        }
+
+        // A repair starts a new grace period; it can never authorise this free.
+        let now = LocalTime::mills() as i64;
+        let repair = {
+            let mut repairs = self.free_repairs.lock();
+            let cutoff = now.saturating_sub(self.free_grace_ms() as i64);
+            repairs.retain(|_, last| *last > cutoff);
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                repairs.entry((id, proof.ack.generation))
+            {
+                slot.insert(now);
+                true
+            } else {
+                false
+            }
+        };
+        if repair {
+            Master::get_metrics()?.free_s3_repair_count.inc();
+            self.fs_dir
+                .read()
+                .free_repair_queue
+                .lock()
+                .push_back((id, proof.ack.generation));
+        }
+        Err(FsError::in_progress_msg(
+            "S3 object mismatch; retry after repair and grace",
+        ))
+    }
+
     pub fn free<T: AsRef<str>>(&self, path: T, recursive: bool) -> FsResult<FreeResult> {
+        self.free_inner(path, recursive, false)
+    }
+
+    pub(crate) fn free_for_ttl(&self, path: &str) -> FsResult<FreeResult> {
+        self.free_inner(path, true, true)
+    }
+
+    fn free_inner(
+        &self,
+        path: impl AsRef<str>,
+        recursive: bool,
+        ttl: bool,
+    ) -> FsResult<FreeResult> {
         self.check_mount_write(path.as_ref())?;
         self.reject_bind_root_mutation(path.as_ref())?;
         let mut fs_dir = self.fs_dir.write();
@@ -1085,10 +1306,34 @@ impl MasterFilesystem {
         self.reject_bind_root_mutation(path.as_ref())?;
         let inp = self.resolve_path(&fs_dir, path.as_ref())?;
         Self::check_not_reserved_path(inp.path())?;
-
-        let mut free_res = fs_dir.free(&inp, recursive)?;
+        let inode = inp
+            .get_last_inode()
+            .ok_or_else(|| FsError::file_not_found(inp.path()))?;
+        if inp.is_root() || !self.has_s3_fs_mode_mount_in(inp.canonical_path())? {
+            let result = fs_dir.free(&inp, recursive)?;
+            drop(fs_dir);
+            return Ok(self.release_freed_blocks(result));
+        }
+        let directory = inode.is_dir();
+        let mut files = Vec::new();
+        let path = inp.canonical_path().to_string();
+        Self::gather_free_candidates(&mut files, path, &inode, recursive);
         drop(fs_dir);
+        let mut total = FreeResult::default();
+        for (name, id) in files {
+            let result = match self.free_one(&name, id, ttl && !directory) {
+                // Each child has its own readiness and TTL. A pending upload
+                // must not prevent eviction of eligible siblings.
+                Err(FsError::InProgress(_)) if directory => continue,
+                other => self.release_freed_blocks(other?),
+            };
+            total.inodes += result.inodes;
+            total.bytes += result.bytes;
+        }
+        Ok(total)
+    }
 
+    fn release_freed_blocks(&self, mut free_res: FreeResult) -> FreeResult {
         self.remove_worker_blocks(&DeleteResult {
             inodes: 0,
             bytes: 0,
@@ -1097,12 +1342,21 @@ impl MasterFilesystem {
             purge_pending: false,
         });
 
-        Ok(free_res)
+        free_res
     }
 
     pub fn rename<T: AsRef<str>>(&self, src: T, dst: T, flags: RenameFlags) -> FsResult<bool> {
-        let src = src.as_ref();
-        let dst = dst.as_ref();
+        self.rename_if_current(src.as_ref(), dst.as_ref(), flags, None)
+            .map(|r| r.0)
+    }
+
+    pub(crate) fn rename_if_current(
+        &self,
+        src: &str,
+        dst: &str,
+        mut flags: RenameFlags,
+        expected: Option<i64>,
+    ) -> FsResult<(bool, Option<i64>)> {
         self.check_mount_write(src)?;
         self.check_mount_write(dst)?;
 
@@ -1127,7 +1381,7 @@ impl MasterFilesystem {
         // A same-path rename is a no-op even when the path is a view source
         // root, so answer it before the source guard.
         if src_canonical == dst_canonical {
-            return Ok(false);
+            return Ok((false, None));
         }
 
         self.reject_bind_source_mutation(src_canonical)?;
@@ -1165,6 +1419,40 @@ impl MasterFilesystem {
             }
         }
 
+        if expected.is_some_and(|id| src_inp.get_last_inode().is_none_or(|i| i.id() != id)) {
+            return Err(FsError::file_not_found(src));
+        }
+        let mut renamed_id = None;
+        if self.is_s3_fs_mode_mount(src_canonical)? {
+            if flags.exchange_mode() {
+                return Err(FsError::operation_not_supported());
+            }
+            if let Some(inode) = src_inp.get_last_inode() {
+                // Report the actual winner under the namespace lock. A stat
+                // after rename could already see a replacement at the destination.
+                renamed_id = inode.is_file().then(|| inode.id());
+                // Only the master can set CACHE_FILL. An ordinary user name
+                // resembling a transfer temp must not suppress write-back.
+                if src_canonical
+                    .strip_prefix(dst_canonical)
+                    .is_some_and(|s| s.starts_with(TRANSFER_TEMP_PATH_MARKER))
+                    && inode
+                        .x_attr()
+                        .is_ok_and(|attrs| attrs.contains_key(TRANSFER_TEMP_XATTR))
+                {
+                    flags.insert(RenameFlags::CACHE_FILL);
+                }
+                if fs_dir.needs_cache_refill(inode.as_ref())? {
+                    if inode.is_dir() {
+                        return err_ext!(FsError::cross_device(
+                            "directory rename requires cached descendants",
+                        ));
+                    }
+                    return Err(FsError::in_progress_msg("rename requires a cache refill"));
+                }
+            }
+        }
+
         // Exchange reuses both existing names; a normal rename writes the
         // destination path.
         if !flags.exchange_mode() {
@@ -1173,8 +1461,7 @@ impl MasterFilesystem {
         if let Some(del_res) = fs_dir.rename(&src_inp, &dst_inp, flags)? {
             self.remove_worker_blocks(&del_res);
         }
-
-        Ok(true)
+        Ok((true, renamed_id))
     }
 
     pub fn create<T: AsRef<str>>(&self, path: T, create_parent: bool) -> FsResult<FileStatus> {
@@ -1539,7 +1826,11 @@ impl MasterFilesystem {
             return Ok(FileBlocks::new(status, vec![]));
         }
 
-        self.invalidate_cache_completion(inode.as_file_ref()?);
+        let file = inode.as_file_ref()?;
+        if file.len > 0 && file.ufs_only() && self.is_s3_fs_mode_mount(inp.canonical_path())? {
+            return Err(FsError::in_progress_msg("write requires a cache refill"));
+        }
+        self.invalidate_cache_completion(file);
         let status = fs_dir.reopen_file(&inp, opts.client_name)?;
         let file = inode.as_file_ref()?;
         let blocks = if !file.blocks.is_empty() {
@@ -4536,12 +4827,62 @@ impl MasterFilesystem {
     }
 
     pub fn set_attr<T: AsRef<str>>(&self, path: T, opts: SetAttrOpts) -> FsResult<FileStatus> {
+        self.set_attr_if_current(path, opts, None, None)
+    }
+
+    pub fn set_attr_if_current<T: AsRef<str>>(
+        &self,
+        path: T,
+        mut opts: SetAttrOpts,
+        expected_inode_id: Option<i64>,
+        expected_content_version: Option<u64>,
+    ) -> FsResult<FileStatus> {
         self.check_mount_write(path.as_ref())?;
         let mut fs_dir = self.fs_dir.write();
         self.check_mount_write(path.as_ref())?;
         let inp = self.resolve_path(&fs_dir, path.as_ref())?;
         Self::check_not_reserved_path(inp.path())?;
         Self::check_not_internal_x_attr(&opts)?;
+        if self.is_s3_fs_mode_mount(inp.canonical_path())?
+            && expected_inode_id.is_none()
+            && expected_content_version.is_none()
+            && opts.add_x_attr.is_empty()
+            && opts.remove_x_attr.is_empty()
+            && inp.get_last_inode().is_some_and(|inode| {
+                inode
+                    .as_file_ref()
+                    .is_ok_and(|file| file.storage_policy.cv_only())
+            })
+        {
+            opts.ufs_mtime = None;
+        }
+        if let (Some(inode_id), Some(version)) = (expected_inode_id, expected_content_version) {
+            let inode = inp
+                .get_last_inode()
+                .ok_or_else(|| FsError::file_not_found(inp.path()))?;
+            let file = inode.as_file_ref()?;
+            if file.id != inode_id || file.content_version() != version {
+                return Ok(inode.to_file_status(inp.path())?);
+            }
+            if file.file_type != FileType::File {
+                opts.ufs_mtime = None;
+                opts.ufs_etag = None;
+            }
+            if let Some(ufs_mtime) = opts.ufs_mtime {
+                let ack = crate::master::meta::inode::UfsAck {
+                    generation: version,
+                    len: file.len,
+                    ufs_mtime,
+                    etag: opts.ufs_etag.clone(),
+                    ack_ms: LocalTime::mills() as i64,
+                    op_id: inode.last_ufs_op_id(),
+                };
+                opts.add_x_attr.insert(
+                    crate::master::meta::inode::INTERNAL_UFS_ACK.to_string(),
+                    serde_json::to_vec(&ack).map_err(|e| FsError::common(e.to_string()))?,
+                );
+            }
+        }
         let status = fs_dir.set_attr(inp, opts)?;
         let completion = if self.conf.read_cache_reservation_enabled {
             let eligible = self
@@ -4631,6 +4972,9 @@ impl MasterFilesystem {
                 dst_path.path()
             )));
         }
+        if self.is_s3_fs_mode_mount(src_path.canonical_path())? {
+            return Err(FsError::operation_not_supported());
+        }
         self.check_path_length(dst_path.canonical_path())?;
         fs_dir.link(src_path, dst_path)
     }
@@ -4671,6 +5015,13 @@ impl MasterFilesystem {
             }
             let file = inode.as_file_ref()?;
             Self::validate_alloc_capacity(file.len, file.replicas, &opts, available)?;
+            if file.ufs_only()
+                && file.len > 0
+                && opts.len > 0
+                && self.is_s3_fs_mode_mount(&fs_dir.get_inode_path(inode.id())?)?
+            {
+                return Err(FsError::in_progress_msg("resize requires a cache refill"));
+            }
             self.invalidate_cache_completion(file);
             let inode_id = inode.id();
             // Journal the canonical source path: replay selects the UFS target

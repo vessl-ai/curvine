@@ -100,7 +100,7 @@ impl Default for FileFeature {
 impl Encode for FileFeature {
     #[inline(always)]
     fn encode(&self, writer: &mut Writer) -> CodecResult<()> {
-        self.x_attr.encode(writer)?;
+        super::encode_xattrs(&self.x_attr, writer)?;
         self.file_write.encode(writer)?;
         self.acl.encode(writer)
     }

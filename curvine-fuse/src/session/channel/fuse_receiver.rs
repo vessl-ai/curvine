@@ -153,6 +153,7 @@ impl<T: FileSystem> FuseReceiver<T> {
         pending_requests: Arc<FastDashMap<u64, Arc<Notify>>>,
         enable_splice: bool,
     ) -> Result<Self, SplicePipeSetupError> {
+        fs.set_pending_requests(pending_requests.clone());
         let pipe2 = if enable_splice {
             Some(new_splice_pipe(buf_size)?)
         } else {
@@ -597,6 +598,16 @@ impl<T: FileSystem> FuseReceiver<T> {
         req: FuseRequest,
         reply: FuseResponse,
     ) -> FuseResult<()> {
+        if req.is_rename() {
+            // Only the staging read may consume the interrupt. Once the rename
+            // RPC starts, finish both it and the dcache update before replying.
+            let _pending = PendingRequestGuard::register(
+                pending_requests.clone(),
+                req.unique(),
+                Arc::new(Notify::new()),
+            );
+            return Self::dispatch_meta(&pending_requests, &fs, &req, &reply).await;
+        }
         if !req.is_interruptible_wait() {
             return Self::dispatch_meta(&pending_requests, &fs, &req, &reply).await;
         }
@@ -709,9 +720,17 @@ impl<T: FileSystem> FuseReceiver<T> {
 
             FuseOperator::BatchForget(op) => reply.send_none(fs.batch_forget(op).await),
 
-            FuseOperator::Rename(op) => reply.send_rep(fs.rename(op).await).await,
+            FuseOperator::Rename(op) => {
+                let res = fs.rename(op).await;
+                let interrupted = res.as_ref().is_err_and(|e| e.errno == EINTR);
+                reply.send_rep_tagged(res, None, interrupted).await
+            }
 
-            FuseOperator::Rename2(op) => reply.send_rep(fs.rename2(op).await).await,
+            FuseOperator::Rename2(op) => {
+                let res = fs.rename2(op).await;
+                let interrupted = res.as_ref().is_err_and(|e| e.errno == EINTR);
+                reply.send_rep_tagged(res, None, interrupted).await
+            }
 
             FuseOperator::FSyncDir(op) => reply.send_rep(fs.fsync_dir(op).await).await,
 
@@ -1113,7 +1132,7 @@ mod tests {
         };
         use crate::raw::fuse_abi::{
             fuse_forget_in, fuse_fsync_in, fuse_getattr_in, fuse_in_header, fuse_interrupt_in,
-            fuse_rename2_in,
+            fuse_rename2_in, fuse_rename_in,
         };
         use crate::session::{FuseRequest, FuseResponse, FuseTask};
         use crate::FuseUtils;
@@ -1578,6 +1597,116 @@ mod tests {
             FuseMetrics::get()
                 .setlkw_wait_duration_us
                 .get_sample_count()
+        }
+
+        struct BlockingRenameFs {
+            polled: Arc<AtomicBool>,
+            pending: crate::fs::PendingRequests,
+            in_rpc: bool,
+        }
+        impl FileSystem for BlockingRenameFs {
+            fn set_pending_requests(
+                &self,
+                pending: Arc<FastDashMap<u64, Arc<tokio::sync::Notify>>>,
+            ) {
+                *self.pending.write() = pending;
+            }
+
+            unsupported_meta_ops!();
+            no_reply_ops!();
+            unsupported_read_op!();
+            unsupported_writeback_ops!();
+
+            fn rename(
+                &self,
+                _op: crate::fs::operator::Rename<'_>,
+            ) -> impl std::future::Future<Output = FuseResult<()>> + Send {
+                let polled = self.polled.clone();
+                async move {
+                    polled.store(true, Ordering::SeqCst);
+                    let notify = self
+                        .pending
+                        .read()
+                        .get(&_op.header.unique)
+                        .map(|n| n.clone())
+                        .expect("rename notification registered");
+                    notify.notified().await;
+                    if self.in_rpc {
+                        // The signal arrived after submission. The reply must still win.
+                        tokio::task::yield_now().await;
+                        return Ok(());
+                    }
+                    crate::err_fuse!(libc::EINTR, "interrupted staging read")
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn interrupted_blocking_rename_replies_eintr() {
+            check_rename_interrupt(false).await;
+        }
+
+        #[tokio::test]
+        async fn interrupt_after_rename_submission_keeps_success_reply() {
+            check_rename_interrupt(true).await;
+        }
+
+        async fn check_rename_interrupt(in_rpc: bool) {
+            FuseMetrics::ensure_init().unwrap();
+            let polled = Arc::new(AtomicBool::new(false));
+            let fs = Arc::new(BlockingRenameFs {
+                in_rpc,
+                polled: polled.clone(),
+                pending: Arc::new(parking_lot::RwLock::new(Arc::new(FastDashMap::default()))),
+            });
+            let pending: Arc<FastDashMap<u64, Arc<tokio::sync::Notify>>> =
+                Arc::new(FastDashMap::default());
+            fs.set_pending_requests(pending.clone());
+            let (reply, mut rx) = metrics_reply(2007, "Rename");
+            let arg = fuse_rename_in { newdir: 1 };
+            let mut payload = BytesMut::new();
+            payload.put_slice(FuseUtils::struct_as_bytes(&arg));
+            payload.put_slice(b"old\0new\0");
+            let request = make_request(12, 2007, 1, &payload);
+
+            let pending2 = pending.clone();
+            let handle = tokio::spawn(async move {
+                super::super::FuseReceiver::dispatch_meta_interrupt(fs, pending, request, reply)
+                    .await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while !polled.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            if let Some(notify) = pending2.get(&2007) {
+                notify.notify_one();
+            }
+            let res = tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+                .await
+                .expect("rename refill must be interruptible")
+                .unwrap();
+            assert!(res.is_ok());
+            match rx.try_recv().unwrap().expect("interrupt reply") {
+                FuseTask::RequestReply {
+                    data,
+                    status,
+                    errno,
+                    ..
+                } => {
+                    if in_rpc {
+                        assert_eq!((data.header().error, errno), (0, 0));
+                    } else {
+                        assert_eq!(data.header().error, -libc::EINTR);
+                        assert_eq!(errno, libc::EINTR);
+                        assert_eq!(status, FuseReqStatus::Interrupted);
+                    }
+                }
+                _ => panic!("expected RequestReply"),
+            }
+            assert!(pending2.is_empty());
         }
 
         // SETLKW interrupted AFTER `set_lkw()` is polled (asserted via `polled`)

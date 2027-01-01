@@ -19,9 +19,14 @@ use crate::session::FuseResponse;
 use crate::{err_fuse, FuseResult};
 use bytes::BytesMut;
 use curvine_fs_api::{StateReader, StateWriter};
+use curvine_runtime::sync::FastDashMap;
 use std::future::Future;
+use std::sync::Arc;
+use tokio::sync::Notify;
 
 pub trait FileSystem: Send + Sync + 'static {
+    fn set_pending_requests(&self, _pending: Arc<FastDashMap<u64, Arc<Notify>>>) {}
+
     fn init(&self, op: Init<'_>) -> impl Future<Output = FuseResult<fuse_init_out>> + Send;
 
     fn lookup(&self, op: Lookup<'_>) -> impl Future<Output = FuseResult<fuse_entry_out>> + Send;

@@ -167,7 +167,6 @@ pub struct Master {
     web_server: Option<WebServer<MasterService>>,
     journal_system: Option<JournalSystem>,
     actor: MasterActor,
-    mount_manager: Arc<MountManager>,
     replication_manager: Arc<MasterReplicationManager>,
     embedded_transfer: Option<Arc<EmbeddedTransfer>>,
 }
@@ -216,6 +215,11 @@ impl Master {
             quota_manager,
         );
 
+        // Restore mounts before leadership can replay any owed UFS operation.
+        // A failure here must stop startup rather than acknowledge exports
+        // whose destination filesystem is not known yet.
+        mount_manager.restore()?;
+
         // step3: Create rpc server.
         let retry_cache = FsRetryCache::with_conf(&conf.master)?;
         let service = MasterService::new(
@@ -244,7 +248,6 @@ impl Master {
             web_server: Some(web_server),
             journal_system: Some(journal_system),
             actor,
-            mount_manager,
             replication_manager,
             embedded_transfer,
         })
@@ -305,9 +308,6 @@ impl Master {
 
         // step4: Start master actor
         self.actor.start()?;
-
-        // reload mount info
-        self.mount_manager.restore_best_effort();
 
         // step5: Start the embedded transfer service. The metadata refresh loop
         // runs immediately; the scheduler is started by the supervisor only

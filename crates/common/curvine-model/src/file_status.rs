@@ -22,6 +22,7 @@ use std::collections::HashMap;
 // NUL cannot appear in a FUSE xattr name, so this persisted metadata key cannot
 // collide with a user-visible extended attribute.
 pub const INTERNAL_CTIME_XATTR: &str = "\0curvine.ctime";
+pub const INTERNAL_CONTENT_VERSION: &str = "\0curvine.content_version";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct FileStatus {
@@ -49,9 +50,23 @@ pub struct FileStatus {
     pub nlink: u32,
 
     pub target: Option<String>,
+    #[serde(skip)]
+    pub etag: Option<String>,
 }
 
 impl FileStatus {
+    pub fn content_version(&self) -> u64 {
+        self.x_attr
+            .get(INTERNAL_CONTENT_VERSION)
+            .and_then(|bytes| bytes.as_slice().try_into().ok())
+            .map(u64::from_le_bytes)
+            .unwrap_or_default()
+    }
+
+    pub fn refill_token(&self) -> Vec<u8> {
+        [self.id.to_le_bytes(), self.content_version().to_le_bytes()].concat()
+    }
+
     pub fn ctime(&self) -> i64 {
         self.x_attr
             .get(INTERNAL_CTIME_XATTR)
@@ -88,7 +103,12 @@ impl FileStatus {
     pub fn is_expired(&self) -> bool {
         let sp = &self.storage_policy;
         if sp.ttl_action != TtlAction::None && sp.ttl_ms > 0 {
-            LocalTime::mills() as i64 > self.mtime.saturating_add(sp.ttl_ms)
+            let start = if !self.is_dir && sp.ttl_action == TtlAction::Free {
+                self.mtime.max(self.atime)
+            } else {
+                self.mtime
+            };
+            LocalTime::mills() as i64 > start.saturating_add(sp.ttl_ms)
         } else {
             false
         }

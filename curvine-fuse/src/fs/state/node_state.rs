@@ -541,7 +541,10 @@ impl NodeState {
             let reader = self.new_reader(path).await?;
             let mut status = reader.status().clone();
             let ino = match ino {
-                Some(ino) => ino,
+                Some(ino) => {
+                    self.set_master_id(ino, status.id);
+                    ino
+                }
                 None => self.next_ino(&status)?,
             };
             status.id = ino as i64;
@@ -559,6 +562,7 @@ impl NodeState {
         let (ino, writer) = match ino {
             Some(ino) => {
                 let writer = self.get_or_create_writer(ino, path, flags, opts).await?;
+                self.set_master_id(ino, writer.status().id);
                 (ino, writer)
             }
             None => {
@@ -1570,7 +1574,9 @@ impl NodeState {
         self.fs.resize(&path, opts).await?;
         // The filesystem resize API does not expose its returned FileBlocks, so
         // fetch the authoritative timestamps when no active writer is available.
-        Ok(self.fs.get_status(&path).await?)
+        let status = self.fs.get_status(&path).await?;
+        self.set_master_id(ino, status.id);
+        Ok(status)
     }
 
     pub async fn fs_rename(
@@ -1580,11 +1586,20 @@ impl NodeState {
         new_id: u64,
         new_name: &str,
         flags: RenameFlags,
+        cancel: Option<Arc<tokio::sync::Notify>>,
     ) -> FuseResult<()> {
         let (old_path, new_path) = self.get_path2(old_id, old_name, new_id, new_name)?;
-        self.fs
-            .rename_with_flags(&old_path, &new_path, flags)
+        let (_, refilled) = self
+            .fs
+            .rename_with_cancel(&old_path, &new_path, flags, cancel)
             .await?;
+        if let Some(master_id) = refilled {
+            let ino = self.dir_read().get_ino(old_id, Some(old_name));
+            if let Some(ino) = ino {
+                self.set_master_id(ino, master_id);
+                self.invalid_cache(ino, None, crate::fuse_metrics::INVAL_REASON_RENAME);
+            }
+        }
         if flags.exchange_mode() {
             self.dir_write()
                 .exchange(old_id, old_name, new_id, new_name)

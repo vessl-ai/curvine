@@ -206,7 +206,7 @@ impl InodeTtlExecutor {
                     InodeView::File(f) => f.len.max(0),
                     _ => 0,
                 };
-                self.filesystem.free(&path, true)?;
+                self.filesystem.free_for_ttl(&path)?;
                 debug!("ttl free {} {:?}", path, inode);
                 Ok((true, inode, reclaimed))
             }

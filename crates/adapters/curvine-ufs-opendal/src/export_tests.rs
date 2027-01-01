@@ -23,11 +23,13 @@ use Call::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Call {
     Head,
+    List,
     Put(usize),
     Start,
     Part(usize),
     Finish,
     Abort,
+    Delete,
 }
 
 #[derive(Default)]
@@ -35,6 +37,8 @@ struct State {
     calls: Vec<Call>,
     conditional: Vec<Call>,
     reject_condition: Option<u16>,
+    error_body: Option<&'static str>,
+    distinct_etags: bool,
     object: Option<Vec<u8>>,
     parts: Vec<u8>,
 }
@@ -53,18 +57,26 @@ impl Store {
 
 impl HttpFetch for Store {
     async fn fetch(&self, req: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
+        tokio::task::yield_now().await;
         let query = req.uri().query().unwrap_or_default();
         let call = match *req.method() {
             Method::HEAD => Head,
+            Method::GET => List,
             Method::PUT if query.is_empty() => Put(req.body().len()),
             Method::POST if query.contains("uploads") => Start,
             Method::PUT if query.contains("partNumber=") => Part(req.body().len()),
             Method::POST if query.contains("uploadId=") => Finish,
             Method::DELETE if query.contains("uploadId=") => Abort,
+            Method::DELETE => Delete,
             _ => panic!("unexpected request: {} {query}", req.method()),
         };
         let mut state = self.state.lock().unwrap();
         state.calls.push(call);
+        let etag = if state.distinct_etags && req.uri().path().ends_with("/second") {
+            "etag-2"
+        } else {
+            "etag"
+        };
         let mut rejection = None;
         if let Some(condition) = req.headers().get("If-None-Match") {
             assert_eq!(condition, "*");
@@ -74,17 +86,28 @@ impl HttpFetch for Store {
                 .reject_condition
                 .or_else(|| state.object.as_ref().map(|_| 412));
         }
+        if let Some(condition) = req.headers().get("If-Match") {
+            assert_eq!(condition, etag);
+            assert!(matches!(call, Put(_) | Finish | Delete));
+            state.conditional.push(call);
+            rejection = state.reject_condition;
+        }
         let (status, body) = match call {
             _ if self.reject == Some(call) => (403, ""),
-            _ if rejection.is_some() => (rejection.unwrap(), ""),
+            _ if rejection.is_some() => (rejection.unwrap(), state.error_body.unwrap_or("<Error><Code>NotImplemented</Code></Error>")),
             Head if state.object.is_none() => (404, ""),
+            List => (
+                200,
+                "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+            ),
             Start => (200, "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>"),
             Finish => (200, "<CompleteMultipartUploadResult><ETag>etag</ETag></CompleteMultipartUploadResult>"),
-            Abort => (204, ""),
+            Abort | Delete => (204, ""),
             _ => (200, ""),
         };
-        if status == 200 {
+        if matches!(status, 200 | 204) {
             match call {
+                Delete => state.object = None,
                 Put(_) => state.object = Some(req.body().to_vec()),
                 Part(_) => state.parts.extend(req.body().to_vec()),
                 Finish => state.object = Some(std::mem::take(&mut state.parts)),
@@ -94,7 +117,7 @@ impl HttpFetch for Store {
         let stream = futures::stream::iter([Ok(Buffer::from(body))]);
         Ok(Response::builder()
             .status(status)
-            .header("ETag", "etag")
+            .header("ETag", etag)
             .header(
                 "Content-Length",
                 if call == Head {
@@ -127,6 +150,115 @@ fn fixture(scheme: &str, exists: bool, reject: Option<Call>) -> (OpendalFileSyst
         .operator
         .layer(HttpClientLayer::new(HttpClient::with(store.clone())));
     (fs, path, store)
+}
+
+#[tokio::test]
+async fn replayed_export_falls_back_only_when_condition_is_unsupported() {
+    for (code, multipart) in [(400, false), (501, true)] {
+        let (fs, path, store) = fixture("s3", true, None);
+        let before = s3_create_only::fallback_counter().get();
+        {
+            let mut state = store.state.lock().unwrap();
+            state.reject_condition = Some(code);
+            state.error_body = Some("<Error><Code>InvalidRequest</Code><Message>If-Match is not supported</Message></Error>");
+        }
+        let mut writer = fs.create_for_export(&path, true).await.unwrap();
+        if multipart {
+            write_parts(&mut writer).await.unwrap();
+        } else {
+            writer.write(b"replacement").await.unwrap();
+        }
+        writer.complete().await.unwrap();
+        assert!(fs.replay().unwrap().state.is_disabled());
+        assert_eq!(s3_create_only::fallback_counter().get(), before + 1);
+        let mut next = fs.create_for_export(&path, true).await.unwrap();
+        next.write(b"replacement two").await.unwrap();
+        next.complete().await.unwrap();
+        assert_eq!(s3_create_only::fallback_counter().get(), before + 1);
+        {
+            let mut state = store.state.lock().unwrap();
+            let commit = if multipart { Finish } else { Put(11) };
+            assert_eq!(state.conditional, [commit]);
+            assert_eq!(
+                state.calls.iter().filter(|call| **call == commit).count(),
+                2
+            );
+            assert_eq!(state.object.take().unwrap(), b"replacement two");
+        }
+        let mut strict = fs.create_for_export(&path, false).await.unwrap();
+        assert!(strict.complete().await.is_err());
+        assert!(store.state.lock().unwrap().object.is_none());
+    }
+    let output = curvine_metrics::Metrics::text_output().unwrap();
+    assert!(output.contains("s3_conditional_fallback_total"));
+}
+
+#[tokio::test]
+async fn unrelated_bad_requests_do_not_disable_conditions() {
+    for body in [
+        "<Error><Code>RequestTimeout</Code></Error>",
+        "<Error><Code>ExpiredToken</Code></Error>",
+        "<Error><Code>BadDigest</Code></Error>",
+        "<Error><Code>InvalidPart</Code></Error>",
+        "<Error><Code>InvalidRequest</Code><Message>invalid input</Message></Error>",
+        "",
+    ] {
+        let (fs, path, store) = fixture("s3", true, None);
+        {
+            let mut state = store.state.lock().unwrap();
+            state.reject_condition = Some(400);
+            state.error_body = Some(body);
+        }
+        let mut first = fs.create_for_export(&path, true).await.unwrap();
+        assert!(first.complete().await.is_err(), "{body}");
+        assert!(fs
+            .delete_if_match(&path, false, Some("etag".into()))
+            .await
+            .is_err());
+        store.state.lock().unwrap().reject_condition = None;
+        let mut next = fs.create_for_export(&path, true).await.unwrap();
+        next.complete().await.unwrap();
+        let state = store.state.lock().unwrap();
+        // OpenDAL can retry a timeout, but every attempt must be fenced.
+        let mutations: Vec<_> = state.calls.iter().copied().filter(|c| *c != Head).collect();
+        assert!(mutations.starts_with(&[Put(0)]));
+        assert!(mutations.ends_with(&[Delete, Put(0)]));
+        assert_eq!(state.conditional, mutations);
+    }
+}
+
+#[tokio::test]
+async fn overlapping_commits_keep_their_own_etags() {
+    let (fs, path, store) = fixture("s3", true, None);
+    store.state.lock().unwrap().distinct_etags = true;
+    let second = Path::new("s3://bucket/second").unwrap();
+    let mut first = fs.create_for_export(&path, true).await.unwrap();
+    let mut other = fs.create_for_export(&second, true).await.unwrap();
+    write_parts(&mut first).await.unwrap();
+    let (a, b, delete) = tokio::join!(
+        first.complete(),
+        other.complete(),
+        fs.delete_if_match(&second, false, Some("etag-2".into()))
+    );
+    a.unwrap();
+    b.unwrap();
+    delete.unwrap();
+    let state = store.state.lock().unwrap();
+    assert_eq!(state.conditional.len(), 3);
+    for call in [Finish, Put(0), Delete] {
+        assert!(state.conditional.contains(&call));
+    }
+}
+
+#[tokio::test]
+async fn conditional_delete_sends_etag_and_surfaces_precondition_failure() {
+    let (fs, path, store) = fixture("s3", true, None);
+    store.state.lock().unwrap().reject_condition = Some(412);
+    let status = fs.get_status(&path).await.unwrap();
+    assert!(fs.delete_if_match(&path, false, status.etag).await.is_err());
+    let state = store.state.lock().unwrap();
+    assert_eq!(state.conditional, [Delete]);
+    assert!(state.object.is_some());
 }
 
 #[tokio::test]
@@ -174,6 +306,7 @@ async fn small_export_publishes_one_put() {
     for _ in 0..2 {
         writer.complete().await.unwrap();
         assert_eq!(store.calls(), [Head, Put(4)]);
+        assert_eq!(writer.status().etag.as_deref(), Some("etag"));
     }
 }
 
@@ -281,7 +414,7 @@ async fn conditional_writer_does_not_change_other_writers_on_the_mount() {
     replace.write(b"replacement").await.unwrap();
     replace.complete().await.unwrap();
     let state = store.state.lock().unwrap();
-    assert_eq!(state.conditional, [Put(0)]);
+    assert_eq!(state.conditional, [Put(0), Put(11)]);
     assert_eq!(state.object.as_deref().unwrap(), b"replacement");
 }
 
@@ -294,6 +427,7 @@ async fn multipart_export_publishes_only_on_completion() {
     for _ in 0..2 {
         writer.complete().await.unwrap();
         assert_eq!(store.calls(), [Head, Start, Part(SIZE), Part(SIZE), Finish]);
+        assert_eq!(writer.status().etag.as_deref(), Some("etag"));
     }
 }
 

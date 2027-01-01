@@ -460,10 +460,16 @@ impl<'a> ResyncWalk<'a> {
         &mut self,
         ufs_path: &Path,
         cv_path: &Path,
-        ufs: FileStatus,
+        mut ufs: FileStatus,
         cv: Option<&FileStatus>,
     ) -> FsResult<()> {
         self.report_progress(false);
+        // S3 LIST may include fractional seconds. Compare and persist the same
+        // precision as the HTTP Last-Modified returned by HEAD and GET.
+        if curvine_fs_api::FsKind::from_scheme_opt(ufs_path.scheme()) == curvine_fs_api::FsKind::S3
+        {
+            ufs.mtime = ufs.mtime / 1000 * 1000;
+        }
         match plan_resync(cv, &ufs) {
             ResyncAction::SkipUnchanged => self.counts.unchanged += 1,
             ResyncAction::SkipUnflushed => self.counts.unflushed += 1,

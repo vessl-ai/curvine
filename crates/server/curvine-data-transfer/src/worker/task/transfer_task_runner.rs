@@ -38,6 +38,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+const PENDING_LOAD_XATTR: &str = "curvine.transfer.pending_load";
 const TRANSFER_COMMIT_JOB_ID_XATTR: &str = "curvine.transfer.job_id";
 const TRANSFER_COMMIT_RUN_ID_XATTR: &str = "curvine.transfer.run_id";
 const TRANSFER_COMMIT_TASK_ID_XATTR: &str = "curvine.transfer.task_id";
@@ -296,19 +297,28 @@ impl TransferTaskRunner {
             // The upload is the commit, so a published object has no rename left
             // to make it idempotent: recognise it here and mark the source
             // before the upload.
-            if let Some((committed_len, ufs_mtime)) =
+            if let Some((committed_len, ufs_mtime, etag)) =
                 self.prepare_direct_commit(&target_path).await?
             {
+                let expected = export_reader.as_ref().map(|r| r.status().clone());
                 if let Some(mut reader) = export_reader {
                     reader.complete().await?;
                 }
                 return self
-                    .finish_already_committed(&source_path, committed_len, ufs_mtime)
+                    .finish_already_committed(
+                        &source_path,
+                        committed_len,
+                        ufs_mtime,
+                        etag,
+                        expected,
+                    )
                     .await;
             }
         }
 
-        let mut stream = self.create_stream(commit_mode, export_reader).await?;
+        let Some(mut stream) = self.create_stream(commit_mode, export_reader).await? else {
+            return Ok(true); // A previous attempt already published this load.
+        };
         if self.task.is_cancel() {
             info!("transfer task canceled: {}", self.log_context());
             return self.cancel_stream(&mut stream).await;
@@ -331,18 +341,32 @@ impl TransferTaskRunner {
         // so the scheduler can retry an otherwise completed data phase.
         self.task.set_loaded_size(copied_bytes);
 
-        let (cv_path, ufs_mtime) = if stream.final_path.is_cv() {
-            // ufs -> cv
-            (&stream.final_path, stream.reader.status().mtime)
+        let ufs_mtime = if stream.final_path.is_cv() {
+            let source = stream.reader.status();
+            if stream.temp_path.is_none() {
+                self.finish_load(&stream.final_path, source, None).await?;
+            }
+            source.mtime
         } else {
-            // cv -> ufs
-            let ufs_status = self.get_ufs()?.get_status(&stream.final_path).await?;
-            (stream.reader.path(), ufs_status.mtime)
+            let status = self.get_ufs()?.get_status(&stream.final_path).await?;
+            let mut attrs = self.cv_commit_attr_opts(status.mtime, false);
+            if FsKind::from_scheme_opt(stream.final_path.scheme()) == FsKind::S3 {
+                let receipt = stream.writer.status().etag.as_ref();
+                if status.len != copied_bytes
+                    || receipt.is_some_and(|tag| Some(tag) != status.etag.as_ref())
+                {
+                    return err_box!("S3 object changed before upload acknowledgement");
+                }
+                attrs.ufs_etag = status.etag;
+                self.fs
+                    .fs_client()
+                    .set_attr_if_current(stream.reader.path(), attrs, Some(stream.reader.status()))
+                    .await?;
+            } else {
+                self.fs.set_attr(stream.reader.path(), attrs).await?;
+            }
+            status.mtime
         };
-
-        let mark_output = stream.final_path.is_cv();
-        let attr_opts = self.cv_commit_attr_opts(ufs_mtime, mark_output);
-        self.fs.set_attr(cv_path, attr_opts).await?;
 
         if let Err(err) = self.update_progress0(copied_bytes, reader_len, true).await {
             if self.task.info.transfer_report.is_some() {
@@ -501,7 +525,7 @@ impl TransferTaskRunner {
         &self,
         commit_mode: CommitMode,
         export_reader: Option<UnifiedReader>,
-    ) -> FsResult<CopyStream> {
+    ) -> FsResult<Option<CopyStream>> {
         let source_path = Path::from_str(&self.task.info.source_path)?;
         let target_path = Path::from_str(&self.task.info.target_path)?;
         let temp_path = match commit_mode {
@@ -515,20 +539,27 @@ impl TransferTaskRunner {
             Some(reader) => reader,
             None => self.open_unified(&source_path).await?,
         };
+        if self.s3_fs_load()? {
+            let etag = reader.status().etag.clone();
+            reader = reader.with_if_match(etag);
+        }
         if !source_path.is_cv() && target_path.is_cv() {
             reader = reader.with_ufs_source(UfsReadSource::Backfill);
         }
 
         // Create writer (automatically selects filesystem based on scheme)
-        let writer = self.create_unified(&write_path).await?;
+        let Some(writer) = self.create_unified(&write_path, reader.status()).await? else {
+            reader.complete().await?;
+            return Ok(None);
+        };
 
-        Ok(CopyStream {
+        Ok(Some(CopyStream {
             reader,
             writer,
             final_path: target_path,
             temp_path,
             commit_mode,
-        })
+        }))
     }
 
     /// The commit protocol for `target_path`; see [`CommitMode`].
@@ -549,7 +580,10 @@ impl TransferTaskRunner {
     /// replay and pinning the journal.
     ///
     /// Returns the length and mtime of an already published object.
-    async fn prepare_direct_commit(&self, target_path: &Path) -> FsResult<Option<(i64, i64)>> {
+    async fn prepare_direct_commit(
+        &self,
+        target_path: &Path,
+    ) -> FsResult<Option<(i64, i64, Option<String>)>> {
         let ufs = self.get_ufs()?;
         let overwrite = self.task.info.job.overwrite.unwrap_or(false);
         match self
@@ -564,7 +598,7 @@ impl TransferTaskRunner {
             }
             CommitTarget::AlreadyCommitted => {
                 let status = ufs.get_status(target_path).await?;
-                Ok(Some((status.len, status.mtime)))
+                Ok(Some((status.len, status.mtime, status.etag)))
             }
         }
     }
@@ -575,10 +609,15 @@ impl TransferTaskRunner {
         source_path: &Path,
         committed_len: i64,
         ufs_mtime: i64,
+        etag: Option<String>,
+        expected: Option<curvine_model::FileStatus>,
     ) -> FsResult<bool> {
         let src_len = self.fs.get_status(source_path).await?.len;
+        let mut opts = self.cv_commit_attr_opts(ufs_mtime, false);
+        opts.ufs_etag = etag;
         self.fs
-            .set_attr(source_path, self.cv_commit_attr_opts(ufs_mtime, false))
+            .fs_client()
+            .set_attr_if_current(source_path, opts, expected.as_ref())
             .await?;
 
         if let Err(err) = self.update_progress0(committed_len, src_len, true).await {
@@ -628,13 +667,16 @@ impl TransferTaskRunner {
         };
         let overwrite = self.task.info.job.overwrite.unwrap_or(false);
         if stream.final_path.is_cv() {
-            match self
-                .validate_cv_commit_target(&stream.final_path, stream.reader.status(), overwrite)
-                .await?
-            {
+            let source = stream.reader.status();
+            let (commit, expected) = self
+                .validate_cv_commit_target(temp_path, &stream.final_path, source, overwrite)
+                .await?;
+            match commit {
                 CommitTarget::RenameTemp => {
                     self.ensure_not_canceled()?;
                     self.fs.rename(temp_path, &stream.final_path).await?;
+                    self.finish_load(&stream.final_path, source, expected.as_ref())
+                        .await?;
                 }
                 CommitTarget::AlreadyCommitted => {
                     if let Err(err) = self.fs.delete(temp_path, false).await {
@@ -678,35 +720,181 @@ impl TransferTaskRunner {
         Ok(())
     }
 
-    async fn validate_cv_commit_target(
+    fn s3_fs_load(&self) -> FsResult<bool> {
+        Ok(self.task.info.job.mount_info.is_fs_mode() && self.get_ufs()?.fs_kind() == FsKind::S3)
+    }
+
+    /// Both copy paths reach this point after HEAD but before the first GET.
+    /// None means this attempt only had to finish or report an earlier load.
+    async fn prepare_load(
         &self,
         path: &Path,
-        source_status: &FileStatus,
-        overwrite: bool,
-    ) -> FsResult<CommitTarget> {
-        match self.fs.get_status(path).await {
-            Ok(status) => cv_commit_target(
-                path,
-                &status,
-                self.is_committed_transfer_output(&status, source_status),
-                overwrite,
-            ),
-            Err(FsError::FileNotFound(_)) => Ok(CommitTarget::RenameTemp),
-            Err(err) => Err(err),
+        source: &FileStatus,
+    ) -> FsResult<Option<CreateFileOpts>> {
+        let temp = path.full_path().contains(TRANSFER_TEMP_PATH_MARKER);
+        let mut opts = self.cv_create_opts(temp);
+        if temp && self.s3_fs_load()? {
+            let target = Path::from_str(&self.task.info.target_path)?;
+            let backing = self.task.info.job.mount_info.get_ufs_path(&target)?;
+            if backing != Path::from_str(&self.task.info.source_path)? {
+                return err_box!("S3 load source is not the target's backing object");
+            }
+            match self.fs.get_status(&target).await {
+                Ok(old) if old.storage_policy.ufs_only() => {
+                    if old.len != source.len
+                        || old.storage_policy.ufs_mtime != source.mtime
+                        || old
+                            .etag
+                            .as_ref()
+                            .is_some_and(|tag| source.etag.as_ref() != Some(tag))
+                    {
+                        return err_box!(
+                            "backing object changed before cache refill of {}",
+                            target
+                        );
+                    }
+                    opts.x_attr
+                        .insert(TRANSFER_TEMP_XATTR.into(), old.refill_token());
+                }
+                Ok(old) => {
+                    if old.storage_policy.cv_only()
+                        && old.is_complete
+                        && old.len == source.len
+                        && source.etag.is_some()
+                        && xattr_equals(&old, TRANSFER_TEMP_XATTR, &old.refill_token())
+                        && xattr_equals(&old, PENDING_LOAD_XATTR, &self.load_receipt(source)?)
+                    {
+                        self.ensure_not_canceled()?;
+                        self.task.set_loaded_size(source.len);
+                        self.finish_load(&target, source, Some(&old)).await?;
+                    } else if !self.is_committed_transfer_output(&old, source, Some(&target)) {
+                        return Err(FsError::file_exists(target.full_path()));
+                    }
+                    self.update_progress0(source.len, source.len, true).await?;
+                    return Ok(None);
+                }
+                Err(FsError::FileNotFound(_)) => {
+                    opts.x_attr
+                        .insert(PENDING_LOAD_XATTR.into(), self.load_receipt(source)?);
+                }
+                Err(err) => return Err(err),
+            }
         }
+        Ok(Some(opts))
+    }
+
+    // Bind the staged bytes to the task (not the attempt) and source HEAD.
+    // This is not an acknowledgement; only finish_load can install one.
+    fn load_receipt(&self, source: &FileStatus) -> FsResult<Vec<u8>> {
+        let info = &self.task.info;
+        let Some(report) = &info.transfer_report else {
+            return err_box!("S3 load has no transfer identity");
+        };
+        serde_json::to_vec(&(
+            &info.job.job_id,
+            report.run_id,
+            &info.task_id,
+            &info.source_path,
+            &info.target_path,
+            source.len,
+            source.mtime,
+            &source.etag,
+        ))
+        .map_err(|e| FsError::common(e.to_string()))
+    }
+
+    async fn validate_cv_commit_target(
+        &self,
+        temp: &Path,
+        path: &Path,
+        source: &FileStatus,
+        overwrite: bool,
+    ) -> FsResult<(CommitTarget, Option<FileStatus>)> {
+        let s3 = self.s3_fs_load()?;
+        let old = match self.fs.get_status(path).await {
+            Ok(status) => {
+                let committed =
+                    self.is_committed_transfer_output(&status, source, s3.then_some(path));
+                if cv_commit_target(path, &status, committed, overwrite)?
+                    == CommitTarget::AlreadyCommitted
+                {
+                    return Ok((CommitTarget::AlreadyCommitted, None));
+                }
+                Some(status)
+            }
+            Err(FsError::FileNotFound(_)) => None,
+            Err(err) => return Err(err),
+        };
+        if !s3 {
+            return Ok((CommitTarget::RenameTemp, None));
+        }
+        let fresh = self
+            .get_ufs()?
+            .get_status(&Path::from_str(&self.task.info.source_path)?)
+            .await?;
+        let staged = self.fs.get_status(temp).await?;
+        if fresh.len != source.len
+            || fresh.mtime != source.mtime
+            || fresh.etag != source.etag
+            || !staged.is_complete
+            || staged.len != source.len
+            || (old.is_none()
+                && !xattr_equals(&staged, PENDING_LOAD_XATTR, &self.load_receipt(source)?))
+        {
+            return err_box!("S3 load changed before publication of {}", path);
+        }
+        // CACHE_FILL preserves the old logical version but adopts the staging
+        // inode id. Never sample the destination after rename to authorise an ack.
+        let id = staged.id;
+        let mut expected = old.unwrap_or(staged);
+        expected.id = id;
+        Ok((CommitTarget::RenameTemp, Some(expected)))
+    }
+
+    async fn finish_load(
+        &self,
+        path: &Path,
+        source: &FileStatus,
+        expected: Option<&FileStatus>,
+    ) -> FsResult<()> {
+        let mut attrs = self.cv_commit_attr_opts(source.mtime, true);
+        if let Some(old) = expected {
+            attrs.ufs_etag = source.etag.clone();
+            if old.storage_policy.ufs_only() {
+                attrs.ttl_ms = None;
+                attrs.ttl_action = None;
+            } else {
+                attrs.remove_x_attr.push(PENDING_LOAD_XATTR.into());
+            }
+        }
+        let current = self
+            .fs
+            .fs_client()
+            .set_attr_if_current(path, attrs, expected)
+            .await?;
+        if expected.is_some_and(|old| old.refill_token() != current.refill_token()) {
+            return err_box!("S3 load target changed before acknowledgement of {}", path);
+        }
+        Ok(())
     }
 
     fn is_committed_transfer_output(
         &self,
         target_status: &FileStatus,
         source_status: &FileStatus,
+        s3_target: Option<&Path>,
     ) -> bool {
         if target_status.len != source_status.len
             || target_status.storage_policy.ufs_mtime != source_status.mtime
+            || (s3_target.is_some()
+                && (!target_status.is_complete
+                    || !target_status.storage_policy.both_exists()
+                    || source_status.etag.is_none()
+                    || target_status.etag != source_status.etag))
         {
             return false;
         }
-        self.has_transfer_commit_marker(target_status, None)
+        self.has_transfer_commit_marker(target_status, s3_target)
     }
 
     async fn validate_ufs_commit_target(
@@ -901,13 +1089,18 @@ impl TransferTaskRunner {
         Ok(UnifiedReader::Cv(reader))
     }
 
-    async fn create_unified(&self, path: &Path) -> FsResult<UnifiedWriter> {
+    async fn create_unified(
+        &self,
+        path: &Path,
+        source: &FileStatus,
+    ) -> FsResult<Option<UnifiedWriter>> {
         if path.is_cv() {
-            let opts = self.cv_create_opts(path.full_path().contains(TRANSFER_TEMP_PATH_MARKER));
-
+            let Some(opts) = self.prepare_load(path, source).await? else {
+                return Ok(None);
+            };
             let overwrite = self.task.info.job.overwrite.unwrap_or(false);
             let writer = self.fs.create_with_opts(path, opts, overwrite).await?;
-            Ok(UnifiedWriter::Cv(writer))
+            Ok(Some(UnifiedWriter::Cv(writer)))
         } else {
             let ufs = self.get_ufs()?;
             let overwrite = self.task.info.job.overwrite.unwrap_or(false);
@@ -916,7 +1109,7 @@ impl TransferTaskRunner {
             // No caller-side exists() pre-check here: it would duplicate the
             // adapter's metadata round trip on every exported object.
             match ufs.create_for_export(path, overwrite).await {
-                Ok(writer) => Ok(writer),
+                Ok(writer) => Ok(Some(writer)),
                 Err(e @ FsError::FileAlreadyExists(_)) if !overwrite => {
                     if ufs.fs_kind() == FsKind::S3 {
                         return Err(e);
@@ -929,7 +1122,7 @@ impl TransferTaskRunner {
                 }
                 Err(FsError::FileNotFound(_)) => {
                     ensure_ufs_parent(&ufs, path).await?;
-                    ufs.create_for_export(path, overwrite).await
+                    ufs.create_for_export(path, overwrite).await.map(Some)
                 }
                 Err(e) => Err(e),
             }
@@ -1088,9 +1281,12 @@ impl TransferTaskRunner {
             CommitMode::RenameTemp => self.transfer_temp_path(target_path)?,
             CommitMode::NoCommit | CommitMode::DirectWrite => target_path.clone(),
         };
+        let Some(opts) = self.prepare_load(&write_path, initial_source).await? else {
+            return Ok(true);
+        };
         let sink = CvFanoutSink::new(
             self.fs.clone(),
-            self.cv_create_opts(write_path.full_path().contains(TRANSFER_TEMP_PATH_MARKER)),
+            opts,
             self.task.info.job.overwrite.unwrap_or(false),
         );
 
@@ -1127,12 +1323,14 @@ impl TransferTaskRunner {
                 return self.finish_canceled().await;
             }
             let overwrite = self.task.info.job.overwrite.unwrap_or(false);
-            match self
-                .validate_cv_commit_target(target_path, initial_source, overwrite)
-                .await?
-            {
+            let (commit, expected) = self
+                .validate_cv_commit_target(&write_path, target_path, initial_source, overwrite)
+                .await?;
+            match commit {
                 CommitTarget::RenameTemp => {
                     sink.publish(&write_path, target_path).await?;
+                    self.finish_load(target_path, initial_source, expected.as_ref())
+                        .await?;
                 }
                 CommitTarget::AlreadyCommitted => {
                     if let Err(err) = sink.remove(&write_path).await {
@@ -1145,12 +1343,11 @@ impl TransferTaskRunner {
                     }
                 }
             }
+        } else {
+            self.finish_load(target_path, initial_source, None).await?;
         }
 
         let ufs_mtime = initial_source.mtime;
-        self.fs
-            .set_attr(target_path, self.cv_commit_attr_opts(ufs_mtime, true))
-            .await?;
 
         if let Err(err) = self.update_progress0(written, src_len, true).await {
             if self.task.info.transfer_report.is_some() {
@@ -1221,6 +1418,10 @@ impl TransferTaskRunner {
                 copied: copied.clone(),
                 deadline_ms,
                 task_timeout_ms,
+                etag: self
+                    .s3_fs_load()?
+                    .then(|| initial_source.etag.clone())
+                    .flatten(),
             };
             let rt = self.fs.clone_runtime();
             let sink = sink.clone();
@@ -1375,6 +1576,7 @@ struct SegmentContext {
     copied: Arc<AtomicI64>,
     deadline_ms: u64,
     task_timeout_ms: u64,
+    etag: Option<String>,
 }
 
 impl SegmentContext {
@@ -1444,6 +1646,7 @@ impl FanoutSink for CvFanoutSink {
                 .ufs
                 .open(&ctx.source_path)
                 .await?
+                .with_if_match(ctx.etag.clone())
                 .with_ufs_source(UfsReadSource::Backfill);
             reader.seek(off).await?;
             let mut writer = fs.open_for_write(&ctx.write_path, false).await?;
@@ -1564,11 +1767,11 @@ fn cv_commit_target(
     if status.is_dir {
         return Err(FsError::is_a_directory(path.full_path()));
     }
+    if committed && !status.storage_policy.ufs_only() {
+        return Ok(CommitTarget::AlreadyCommitted);
+    }
     if overwrite || status.storage_policy.ufs_only() {
         return Ok(CommitTarget::RenameTemp);
-    }
-    if committed {
-        return Ok(CommitTarget::AlreadyCommitted);
     }
     Err(FsError::file_exists(path.full_path()))
 }
@@ -2066,6 +2269,20 @@ mod tests {
         )
     }
 
+    #[test]
+    fn overwrite_true_replay_recognises_the_tasks_own_output() {
+        for state in [StorageState::Cv, StorageState::Both] {
+            assert_eq!(
+                cv_target(state, true, true).unwrap(),
+                CommitTarget::AlreadyCommitted
+            );
+        }
+        assert_eq!(
+            cv_target(StorageState::Ufs, true, true).unwrap(),
+            CommitTarget::RenameTemp
+        );
+    }
+
     /// `overwrite=false` protects Curvine data, not the cache: an entry with no
     /// Curvine blocks only caches a UFS object, so a load may refill it. An
     /// entry written by another job still refuses, and a retried task is still
@@ -2392,6 +2609,7 @@ mod tests {
             let mut stream = runner
                 .create_stream(CommitMode::DirectWrite, None)
                 .await
+                .unwrap()
                 .unwrap();
             assert!(
                 stream.temp_path.is_none(),

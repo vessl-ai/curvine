@@ -27,7 +27,7 @@ impl Default for DirFeature {
 impl Encode for DirFeature {
     #[inline(always)]
     fn encode(&self, writer: &mut Writer) -> CodecResult<()> {
-        self.x_attr.encode(writer)?;
+        super::encode_xattrs(&self.x_attr, writer)?;
         self.acl.encode(writer)
     }
 }

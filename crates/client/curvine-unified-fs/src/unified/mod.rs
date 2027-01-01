@@ -227,6 +227,16 @@ impl UnifiedReader {
         self
     }
 
+    /// Pin subsequent reads to an observed ETag on OpenDAL-backed readers.
+    pub fn with_if_match(self, _etag: Option<String>) -> Self {
+        #[cfg(feature = "opendal")]
+        if let Self::Opendal(mut reader) = self {
+            reader.if_match = _etag;
+            return Self::Opendal(reader);
+        }
+        self
+    }
+
     /// Bound speculative Curvine RPCs to the caller's current file range.
     pub fn set_read_end(&mut self, end: i64) {
         match self {
@@ -307,6 +317,7 @@ impl_reader_for_enum! {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 pub enum UfsFileSystem {
     #[cfg(feature = "opendal")]
@@ -337,6 +348,31 @@ impl_filesystem_for_enum! {
 }
 
 impl UfsFileSystem {
+    pub async fn stat_replayed(&self, path: &Path, _marker: bool) -> FsResult<Option<String>> {
+        #[cfg(feature = "opendal")]
+        if let Self::Opendal(fs) = self {
+            if fs.fs_kind() == FsKind::S3 {
+                return fs.stat_exact_etag(path, _marker).await;
+            }
+        }
+        Ok(self.get_status(path).await?.etag)
+    }
+
+    pub async fn delete_replayed(
+        &self,
+        path: &Path,
+        _marker: bool,
+        _etag: Option<String>,
+    ) -> FsResult<()> {
+        #[cfg(feature = "opendal")]
+        if let Self::Opendal(fs) = self {
+            if fs.fs_kind() == FsKind::S3 {
+                return fs.delete_if_match(path, _marker, _etag).await;
+            }
+        }
+        self.delete(path, _marker).await.map(|_| ())
+    }
+
     pub fn new(
         path: &Path,
         conf: HashMap<String, String>,

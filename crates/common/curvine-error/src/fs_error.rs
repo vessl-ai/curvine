@@ -79,6 +79,7 @@ pub enum ErrorKind {
     CrossDevice = 40,
     NameTooLong = 41,
     OpenRaft = 42,
+    OperationNotSupported = 43,
 
     #[num_enum(default)]
     Common = 10000,
@@ -184,6 +185,10 @@ pub enum FsError {
 
     #[error("{0}")]
     Unsupported(ErrorImpl<StringError>),
+
+    // Implemented, but not supported by this filesystem (EOPNOTSUPP).
+    #[error("{0}")]
+    OperationNotSupported(ErrorImpl<StringError>),
 
     #[error("{0}")]
     Ufs(ErrorImpl<StringError>),
@@ -434,6 +439,10 @@ impl FsError {
         Self::DiskOutOfSpace(ErrorImpl::with_source(msg.into().into()))
     }
 
+    pub fn operation_not_supported() -> Self {
+        Self::OperationNotSupported(ErrorImpl::with_source("Operation not supported".into()))
+    }
+
     pub fn unsupported<T: Into<String>>(feature: T) -> Self {
         let msg = format!("{} is not implemented", feature.into());
         Self::Unsupported(ErrorImpl::with_source(msg.into()))
@@ -515,6 +524,7 @@ impl FsError {
             FsError::DiskOutOfSpace(_) => ErrorKind::DiskOutOfSpace,
             FsError::InProgress(_) => ErrorKind::InProgress,
             FsError::Unsupported(_) => ErrorKind::Unsupported,
+            FsError::OperationNotSupported(_) => ErrorKind::OperationNotSupported,
             FsError::Ufs(_) => ErrorKind::Ufs,
             FsError::Expired(_) => ErrorKind::Expired,
             FsError::UnsupportedUfsRead(_) => ErrorKind::UnsupportedUfsRead,
@@ -669,6 +679,7 @@ impl ErrorExt for FsError {
             FsError::DiskOutOfSpace(e) => FsError::DiskOutOfSpace(e.ctx(ctx)),
             FsError::InProgress(e) => FsError::InProgress(e.ctx(ctx)),
             FsError::Unsupported(e) => FsError::Unsupported(e.ctx(ctx)),
+            FsError::OperationNotSupported(e) => FsError::OperationNotSupported(e.ctx(ctx)),
             FsError::Ufs(e) => FsError::Ufs(e.ctx(ctx)),
             FsError::Expired(e) => FsError::Expired(e.ctx(ctx)),
             FsError::UnsupportedUfsRead(e) => FsError::UnsupportedUfsRead(e.ctx(ctx)),
@@ -717,6 +728,7 @@ impl ErrorExt for FsError {
             FsError::DiskOutOfSpace(e) => e.encode(ErrorKind::DiskOutOfSpace),
             FsError::InProgress(e) => e.encode(ErrorKind::InProgress),
             FsError::Unsupported(e) => e.encode(ErrorKind::Unsupported),
+            FsError::OperationNotSupported(e) => e.encode(ErrorKind::OperationNotSupported),
             FsError::Ufs(e) => e.encode(ErrorKind::Ufs),
             FsError::Expired(e) => e.encode(ErrorKind::Expired),
             FsError::UnsupportedUfsRead(e) => e.encode(ErrorKind::UnsupportedUfsRead),
@@ -768,6 +780,7 @@ impl ErrorExt for FsError {
             ErrorKind::DiskOutOfSpace => FsError::DiskOutOfSpace(de.into_string()),
             ErrorKind::InProgress => FsError::InProgress(de.into_string()),
             ErrorKind::Unsupported => FsError::Unsupported(de.into_string()),
+            ErrorKind::OperationNotSupported => FsError::OperationNotSupported(de.into_string()),
             ErrorKind::Ufs => FsError::Ufs(de.into_string()),
             ErrorKind::Expired => FsError::Expired(de.into_string()),
             ErrorKind::UnsupportedUfsRead => FsError::UnsupportedUfsRead(de.into_string()),
@@ -991,6 +1004,7 @@ mod tests {
     #[test]
     pub fn openraft_error_round_trip_test() {
         assert_eq!(ErrorKind::OpenRaft as i32, 42);
+        assert_eq!(ErrorKind::from(43) as i32, 43);
 
         let error = FsError::OpenRaft(ErrorImpl::with_source("openraft write failed".into()));
         assert!(matches!(error.kind(), ErrorKind::OpenRaft));

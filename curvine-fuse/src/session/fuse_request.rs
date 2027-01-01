@@ -93,6 +93,10 @@ impl FuseRequest {
         matches!(self.opcode, FUSE_SETLKW)
     }
 
+    pub fn is_rename(&self) -> bool {
+        matches!(self.opcode, FUSE_RENAME | FUSE_RENAME2)
+    }
+
     pub fn is_stream(&self) -> bool {
         matches!(
             self.opcode,

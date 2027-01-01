@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::file::{FsContext, MasterHandshake, SessionMutationGuard};
+use crate::file::{CurvineFileSystem, FsContext, MasterHandshake, SessionMutationGuard};
 use bytes::BytesMut;
 use curvine_config::{ClientConf, ClusterConf, UfsConf, UfsConfBuilder};
 use curvine_core_error::err_box;
@@ -32,11 +32,20 @@ use std::collections::{HashMap, LinkedList};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Notify;
 use tokio::time::Instant;
+
+pub type Refill = fn(
+    CurvineFileSystem,
+    Path,
+    FileStatus,
+    Option<Arc<Notify>>,
+) -> futures::future::BoxFuture<'static, FsResult<i64>>;
 
 #[derive(Clone)]
 pub struct FsClient {
     context: Arc<FsContext>,
+    pub(crate) refill: Option<Refill>,
     connector: Arc<ClusterConnector>,
     follower_peer_cursor: Arc<AtomicUsize>,
     follower_peer_cooldowns: Arc<Mutex<HashMap<InetAddr, Instant>>>,
@@ -106,6 +115,8 @@ impl FsClient {
         let connector = context.connector.clone();
         Self {
             context,
+
+            refill: None,
             connector,
             follower_peer_cursor: Arc::new(AtomicUsize::new(0)),
             follower_peer_cooldowns: Arc::new(Mutex::new(HashMap::new())),
@@ -341,7 +352,27 @@ impl FsClient {
             flags: flags.value(),
             first_block_client: alloc_first_block.then(|| self.context.client_addr_pb()),
         };
-        let rep_header: OpenFileResponse = self.rpc(RpcCode::OpenFile, header).await?;
+        let mut refill_done = false;
+        let mut publication_retry = false;
+        let rep_header: OpenFileResponse = loop {
+            match self.rpc(RpcCode::OpenFile, header.clone()).await {
+                Err(err @ FsError::InProgress(_)) if !refill_done => {
+                    match self.refill_for_write(path, None, err, None).await {
+                        Ok(_) => refill_done = true,
+                        Err(FsError::FileAlreadyExists(_) | FsError::InProgress(_)) => {
+                            refill_done = true
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(FsError::FileAlreadyExists(_) | FsError::InProgress(_))
+                    if refill_done && !publication_retry =>
+                {
+                    publication_retry = true;
+                }
+                result => break result?,
+            }
+        };
         let file_blocks = ProtoUtils::file_blocks_from_pb(rep_header.file_blocks);
         // A block without workers cannot be written directly; leave it to the
         // AddBlock/AssignWorker path.
@@ -350,6 +381,30 @@ impl FsClient {
             .map(ProtoUtils::located_block_from_pb)
             .filter(|v| !v.should_assign());
         Ok((file_blocks, first_block))
+    }
+
+    async fn refill_for_write(
+        &self,
+        path: &Path,
+        inode: Option<i64>,
+        err: FsError,
+        cancel: Option<Arc<Notify>>,
+    ) -> FsResult<i64> {
+        let Some(load) = self.refill else {
+            return Err(err);
+        };
+        let blocks = self.get_block_locations(path).await?;
+        if !blocks.storage_policy.ufs_only()
+            || !blocks.is_complete
+            || inode.is_some_and(|id| id != blocks.id)
+        {
+            return Err(err);
+        }
+        let cv = CurvineFileSystem {
+            fs_context: self.context.clone(),
+            fs_client: Arc::new(self.clone()),
+        };
+        load(cv, path.clone(), blocks.status, cancel).await
     }
 
     pub async fn file_status(&self, path: &Path) -> FsResult<FileStatus> {
@@ -518,15 +573,51 @@ impl FsClient {
     }
 
     pub async fn rename(&self, src: &Path, dst: &Path, flags: RenameFlags) -> FsResult<bool> {
+        self.rename_with_cancel(src, dst, flags, None)
+            .await
+            .map(|r| r.0)
+    }
+
+    pub async fn rename_with_cancel(
+        &self,
+        src: &Path,
+        dst: &Path,
+        flags: RenameFlags,
+        cancel: Option<Arc<Notify>>,
+    ) -> FsResult<(bool, Option<i64>)> {
         let _mutation_guard = self.mutation_guard([src, dst]);
-        let header = RenameRequest {
+        let mut header = RenameRequest {
             src: src.encode(),
             dst: dst.encode(),
             flags: flags.value(),
+            expected_inode_id: None,
         };
-
-        let rep_header: RenameResponse = self.rpc(RpcCode::Rename, header).await?;
-        Ok(rep_header.result)
+        for attempt in 0..=2 {
+            let result: FsResult<RenameResponse> = self.rpc(RpcCode::Rename, header.clone()).await;
+            match result {
+                Err(err @ FsError::InProgress(_)) if attempt < 2 => {
+                    match self
+                        .refill_for_write(src, header.expected_inode_id, err, cancel.clone())
+                        .await
+                    {
+                        Ok(id) => header.expected_inode_id = Some(id),
+                        Err(FsError::FileAlreadyExists(_) | FsError::InProgress(_))
+                            if header.expected_inode_id.is_none() =>
+                        {
+                            // Another publisher won. Retry the rename once, not the refill.
+                            let reply: RenameResponse = self.rpc(RpcCode::Rename, header).await?;
+                            return Ok((reply.result, reply.inode_id));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                other => {
+                    let reply = other?;
+                    return Ok((reply.result, reply.inode_id.or(header.expected_inode_id)));
+                }
+            }
+        }
+        unreachable!("final rename attempt always returns")
     }
 
     pub async fn list_status(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
@@ -1151,10 +1242,21 @@ impl FsClient {
     }
 
     pub async fn set_attr(&self, path: &Path, opts: SetAttrOpts) -> FsResult<FileStatus> {
+        self.set_attr_if_current(path, opts, None).await
+    }
+
+    pub async fn set_attr_if_current(
+        &self,
+        path: &Path,
+        opts: SetAttrOpts,
+        expected: Option<&FileStatus>,
+    ) -> FsResult<FileStatus> {
         let _mutation_guard = self.mutation_guard([path]);
         let req = SetAttrRequest {
             path: path.encode(),
             opts: ProtoUtils::set_attr_opts_to_pb(opts),
+            expected_inode_id: expected.map(|s| s.id),
+            expected_content_version: expected.map(FileStatus::content_version),
         };
         let rep: SetAttrResponse = self.rpc(RpcCode::SetAttr, req).await?;
         Ok(ProtoUtils::file_status_from_pb(rep.status))
@@ -1256,7 +1358,35 @@ impl FsClient {
             inode_id,
         };
 
-        let rep: FileResizeResponse = self.rpc(RpcCode::ResizeFile, req).await?;
+        let mut req = req;
+        let mut refill_done = false;
+        let mut publication_retry = false;
+        let rep: FileResizeResponse = loop {
+            match self.rpc(RpcCode::ResizeFile, req.clone()).await {
+                Err(err @ FsError::InProgress(_)) if !refill_done => {
+                    match self.refill_for_write(path, inode_id, err, None).await {
+                        Ok(id) => {
+                            req.inode_id = Some(id);
+                            refill_done = true;
+                        }
+                        // A path-based operation can retry a competing fill. A
+                        // handle must never follow a name to a different inode.
+                        Err(FsError::FileAlreadyExists(_) | FsError::InProgress(_))
+                            if inode_id.is_none() =>
+                        {
+                            refill_done = true;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(FsError::FileAlreadyExists(_) | FsError::InProgress(_))
+                    if refill_done && !publication_retry =>
+                {
+                    publication_retry = true;
+                }
+                result => break result?,
+            }
+        };
         Ok(ProtoUtils::file_blocks_from_pb(rep.file_blocks))
     }
 

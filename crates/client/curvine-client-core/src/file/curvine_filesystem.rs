@@ -95,6 +95,10 @@ impl CurvineFileSystem {
         Ok(fs)
     }
 
+    pub fn set_refill(&mut self, load: super::fs_client::Refill) {
+        Arc::make_mut(&mut self.fs_client).refill = Some(load);
+    }
+
     pub fn conf(&self) -> &ClusterConf {
         &self.fs_context.conf
     }
@@ -249,6 +253,18 @@ impl CurvineFileSystem {
         flags: RenameFlags,
     ) -> FsResult<bool> {
         self.fs_client.rename(src, dst, flags).await
+    }
+
+    pub async fn rename_with_cancel(
+        &self,
+        src: &Path,
+        dst: &Path,
+        flags: RenameFlags,
+        cancel: Option<Arc<tokio::sync::Notify>>,
+    ) -> FsResult<(bool, Option<i64>)> {
+        self.fs_client
+            .rename_with_cancel(src, dst, flags, cancel)
+            .await
     }
 
     pub async fn delete(&self, path: &Path, recursive: bool) -> FsResult<DeleteResult> {
@@ -505,7 +521,81 @@ impl CurvineFileSystem {
         self.fs_client.get_mount_info_bytes(path).await
     }
 
+    /// Stage a complete backend read in a private output before publishing it.
+    pub async fn stage_refill(
+        &self,
+        path: &Path,
+        mut opts: CreateFileOpts,
+        current: &FileStatus,
+        mut reader: impl Reader,
+        cancel: Option<Arc<tokio::sync::Notify>>,
+    ) -> FsResult<i64> {
+        use curvine_model::{TtlAction, TRANSFER_TEMP_PATH_MARKER, TRANSFER_TEMP_XATTR};
+        if reader.len() != current.len
+            || current
+                .etag
+                .as_ref()
+                .is_some_and(|tag| reader.status().etag.as_ref() != Some(tag))
+            || (current.storage_policy.ufs_mtime > 0
+                && reader.status().mtime != current.storage_policy.ufs_mtime)
+        {
+            return err_box!("backing object changed before cache refill of {}", path);
+        }
+        opts.create_parent = false;
+        opts.storage_policy.ttl_action = TtlAction::Delete;
+        opts.storage_policy.ttl_ms = 86_400_000;
+        opts.x_attr
+            .insert(TRANSFER_TEMP_XATTR.into(), current.refill_token());
+        let temp = Path::from_str(format!(
+            "{}{}{}",
+            path.full_path(),
+            TRANSFER_TEMP_PATH_MARKER,
+            curvine_runtime::common::Utils::uuid()
+        ))?;
+        let mut writer = self.create_with_opts(&temp, opts, false).await?;
+        let result = async {
+            loop {
+                let data = if let Some(cancel) = cancel.as_ref() {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.notified() => return err_box!(curvine_model::REFILL_INTERRUPTED),
+                        data = reader.async_read(None) => data?,
+                    }
+                } else {
+                    reader.async_read(None).await?
+                };
+                if data.is_empty() {
+                    break;
+                }
+                writer.async_write(data).await?;
+            }
+            reader.complete().await?;
+            if writer.pos() != current.len {
+                return err_box!("short read during cache refill of {}", path);
+            }
+            writer.complete().await?;
+            self.rename_with_flags(&temp, path, RenameFlags::empty())
+                .await?;
+            Ok(writer.status().id)
+        }
+        .await;
+        if result.is_err() {
+            let _ = writer.cancel().await;
+            let _ = self.delete_with_opts(&temp, false, true).await;
+        }
+        result
+    }
+
     pub async fn resize(&self, path: &Path, opts: FileAllocOpts) -> FsResult<()> {
+        opts.validate()?;
+        if opts.truncate && opts.len == 0 {
+            if let Ok(status) = self.get_status(path).await {
+                if status.storage_policy.ufs_only() {
+                    self.fs_client.resize_by_id(path, status.id, opts).await?;
+                    return Ok(());
+                }
+            }
+        }
         let create_opts = self.create_opts_builder().create_parent(true).build();
         let flags = OpenFlags::new_write_only()
             .set_create(true)
