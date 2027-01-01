@@ -839,6 +839,46 @@ fn pending_rename() -> CommonResult<()> {
 
 #[test]
 #[ignore = "requires disposable MinIO"]
+fn directory_rename_free_waits_for_committed_replay() -> CommonResult<()> {
+    run_proxy(false, async |t| {
+        let file = Path::from("/m/d/a");
+        let dir = Path::from("/m/d");
+        let moved_dir = Path::from("/m/d2");
+        let moved_file = Path::from("/m/d2/a");
+        t.seed(&file, false).await?;
+        let previous_ack = t.ack_ms(&file)?;
+        let repairs = t.metric("free_s3_repair_count");
+        // A directory at the export target pins replay at an unrelated entry.
+        t.s3("directory", "blocked");
+        t.write(&Path::from("/m/blocked"), DATA).await?;
+        t.fs.rename(&dir, &moved_dir).await?;
+        let proxy = t.proxy.as_ref().unwrap();
+        proxy.control(r#"{"action":"reset"}"#)?;
+        let res = t.master.free("/m/d2/a", false)?;
+        assert_eq!(res.inodes, 0);
+        assert!(t
+            .master
+            .file_status("/m/d2/a")?
+            .storage_policy
+            .both_exists());
+        assert_eq!(t.metric("free_s3_repair_count"), repairs);
+        let log = proxy.control(r#"{"action":"status"}"#)?;
+        assert!(
+            !log.contains(&format!(r#"["PUT", "/{}/d2/a""#, t.bucket)),
+            "{log}"
+        );
+        t.s3("remove", "blocked/");
+        t.drain().await?;
+        t.wait_new_ack(&moved_file, previous_ack, 2000).await?;
+        let freed = t.master.free("/m/d2/a", false)?;
+        assert_eq!(freed.inodes, 1);
+        assert!(t.master.file_status("/m/d2/a")?.storage_policy.ufs_only());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires disposable MinIO"]
 fn renamed_then_changed() -> CommonResult<()> {
     run(false, async |t| {
         let a = Path::from("/m/a");
