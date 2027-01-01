@@ -633,11 +633,13 @@ fn writer_and_allocation() -> CommonResult<()> {
             t.fs.conf().clone(),
             t.fs.clone_runtime(),
         )?;
-        standalone
+        let err = standalone
             .resize(&a, FileAllocOpts::with_truncate(4))
-            .await?;
-        t.drain().await?;
-        assert_eq!(t.s3("read", "a"), b"abcd");
+            .await
+            .expect_err("plain core must reject a freed-file mutation");
+        assert!(err.to_string().contains("cache refill"), "{err}");
+        assert!(t.master.file_status(a.path())?.storage_policy.ufs_only());
+        assert_eq!(t.s3("read", "a"), b"abcde");
         Ok(())
     })
 }

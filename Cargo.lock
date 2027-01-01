@@ -2220,7 +2220,6 @@ dependencies = [
  "curvine-rpc",
  "curvine-runtime",
  "curvine-sys",
- "curvine-ufs-opendal",
  "dashmap 5.5.3",
  "futures",
  "fxhash",

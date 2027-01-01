@@ -115,28 +115,8 @@ impl FsClient {
         let connector = context.connector.clone();
         Self {
             context,
-            #[cfg(not(feature = "opendal-s3"))]
+
             refill: None,
-            #[cfg(feature = "opendal-s3")]
-            refill: Some(|cv, path, status, cancel| {
-                Box::pin(async move {
-                    use curvine_fs_api::{FileSystem, FsKind};
-                    let mount = cv
-                        .get_mount_info(&path)
-                        .await?
-                        .filter(|m| m.is_fs_mode())
-                        .ok_or_else(|| FsError::unsupported_ufs_read(path.path()))?;
-                    let source = mount.get_ufs_path(&path)?;
-                    if FsKind::from_scheme_opt(source.scheme()) != FsKind::S3 {
-                        return Err(FsError::unsupported_ufs_read(path.path()));
-                    }
-                    let opts = mount.merge_create_opts(cv.create_opts_builder().build());
-                    let ufs =
-                        curvine_ufs_opendal::OpendalFileSystem::new(&source, mount.properties)?;
-                    cv.stage_refill(&path, opts, &status, ufs.open(&source).await?, cancel)
-                        .await
-                })
-            }),
             connector,
             follower_peer_cursor: Arc::new(AtomicUsize::new(0)),
             follower_peer_cooldowns: Arc::new(Mutex::new(HashMap::new())),

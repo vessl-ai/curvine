@@ -20,7 +20,6 @@ curvine-model = { workspace = true }
 curvine-fs-api = { workspace = true }
 curvine-config = { workspace = true }
 curvine-metrics = { workspace = true }
-curvine-ufs-opendal = { workspace = true, optional = true }
 once_cell = { workspace = true }
 hyper = { workspace = true }
 prost = { workspace = true }
@@ -42,5 +41,4 @@ rand = { workspace = true }
 
 [features]
 default = []
-opendal-s3 = ["curvine-ufs-opendal/opendal-s3"]
 test-util = []
