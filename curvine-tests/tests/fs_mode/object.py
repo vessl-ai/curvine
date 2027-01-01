@@ -25,6 +25,8 @@ elif action == 'put-other':
     s3.put_object(Bucket=bucket, Key=key, Body=b'abcdefgh')
 elif action == 'put-large':
     s3.put_object(Bucket=bucket, Key=key, Body=b'p' * (3 * 1024 * 1024))
+elif action == 'put-multi':
+    s3.put_object(Bucket=bucket, Key=key, Body=b'\x03' * (24 * 1024 * 1024))
 elif action == 'remove':
     s3.delete_object(Bucket=bucket, Key=key)
 elif action == 'directory':

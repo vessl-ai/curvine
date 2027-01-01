@@ -433,6 +433,7 @@ pub struct OpendalReader {
     byte_stream: Option<opendal::FuturesBytesStream>,
     status: FileStatus,
     read_policy: ReadPolicy,
+    pub if_match: Option<String>,
     /// Hard upper bound for one chunk fetch, including opendal's own retries.
     operation_timeout: Duration,
 }
@@ -453,10 +454,12 @@ impl OpendalReader {
                 .saturating_add(self.chunk_size as u64)
                 .min(self.length as u64);
 
-            let data = self
-                .operator
-                .read_with(&self.object_path)
-                .range(start..end)
+            let request = self.operator.read_with(&self.object_path).range(start..end);
+            let request = match &self.if_match {
+                Some(tag) => request.if_match(tag),
+                None => request,
+            };
+            let data = request
                 .await
                 .map_err(|e| opendal_error("Failed to read random range", &self.object_path, e))?
                 .to_bytes();
@@ -476,10 +479,16 @@ impl OpendalReader {
         }
 
         if self.byte_stream.is_none() {
-            let reader = read_metrics::for_stream(&self.operator, self.read_source)
+            let stream_operator = read_metrics::for_stream(&self.operator, self.read_source);
+            let reader = stream_operator
                 .reader_with(&self.object_path)
                 .chunk(self.chunk_size)
-                .concurrent(self.concurrent)
+                .concurrent(self.concurrent);
+            let reader = match &self.if_match {
+                Some(tag) => reader.if_match(tag),
+                None => reader,
+            };
+            let reader = reader
                 .await
                 .map_err(|e| opendal_error("Failed to create reader", &self.object_path, e))?;
 
@@ -1659,6 +1668,7 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
             byte_stream: None,
             status,
             read_policy: ReadPolicy::Sequential,
+            if_match: None,
             operation_timeout: self.operation_timeout,
         })
     }

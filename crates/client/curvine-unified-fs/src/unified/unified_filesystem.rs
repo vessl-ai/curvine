@@ -1158,6 +1158,11 @@ impl UnifiedFileSystem {
     ) -> FsResult<i64> {
         let ufs_path = mnt.get_ufs_path(path)?;
         let reader = mnt.ufs()?.open(&ufs_path).await?;
+        let etag = current
+            .etag
+            .clone()
+            .or_else(|| reader.status().etag.clone());
+        let reader = reader.with_if_match(etag);
         cv.stage_refill(
             path,
             mnt.info.merge_create_opts(opts),

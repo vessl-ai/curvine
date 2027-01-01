@@ -117,6 +117,82 @@ async fn load_attempt(
     .await?)
 }
 
+async fn seed_multi(t: &Fixture, path: &Path, free: bool) -> CommonResult<()> {
+    let data = vec![3; 24 * 1024 * 1024];
+    t.write(path, &data).await?;
+    timeout(WAIT, t.fs.wait_job_complete(path, true)).await??;
+    t.drain().await?;
+    t.wait_free_ready(path).await?;
+    if free {
+        t.fs.free(path, false).await?;
+    }
+    Ok(())
+}
+
+fn assert_multi_replacement(t: &Fixture, key: &str) {
+    let data = t.s3("read", key);
+    assert_eq!(data.len(), 24 * 1024 * 1024);
+    assert!(data.iter().all(|b| *b == 7));
+}
+
+fn assert_no_transfer_temp(t: &Fixture) -> CommonResult<()> {
+    for status in t.master.list_status("/m")? {
+        assert!(!status.name.contains("curvine-transfer-tmp"), "{status:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires disposable MinIO"]
+fn stage_refill_aborts_on_same_length_replacement_between_chunks() -> CommonResult<()> {
+    run_proxy(false, async |t| {
+        let a = Path::from("/m/stage");
+        seed_multi(t, &a, true).await?;
+        let proxy = t.proxy.as_ref().unwrap();
+        proxy.control(r#"{"action":"reset"}"#)?;
+        proxy.control(&format!(
+            r#"{{"action":"replace_after_get","key":"{}/stage"}}"#,
+            t.bucket
+        ))?;
+        let result =
+            t.fs.resize(&a, FileAllocOpts::with_truncate(24 * 1024 * 1024))
+                .await;
+        let err = result.expect_err("refill unexpectedly published mixed bytes");
+        assert!(
+            err.to_string().contains("412") || err.to_string().contains("PreconditionFailed"),
+            "{err}"
+        );
+        assert!(t.master.file_status(a.path())?.storage_policy.ufs_only());
+        assert_multi_replacement(t, "stage");
+        assert_no_transfer_temp(t)?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires disposable MinIO"]
+fn transfer_load_aborts_on_same_length_replacement_between_chunks() -> CommonResult<()> {
+    run_proxy(false, async |t| {
+        t.s3("put-multi", "multi");
+        let proxy = t.proxy.as_ref().unwrap();
+        proxy.control(r#"{"action":"reset"}"#)?;
+        proxy.control(&format!(
+            r#"{{"action":"replace_after_get","key":"{}/multi"}}"#,
+            t.bucket
+        ))?;
+        let progress = load_attempt(t, "multi", "task", 1).await?;
+        assert_eq!(progress.state, WorkerTaskState::Failed, "{progress:?}");
+        assert!(
+            progress.message.contains("412") || progress.message.contains("PreconditionFailed"),
+            "{progress:?}"
+        );
+        assert!(t.master.file_status("/m/multi").is_err());
+        assert_multi_replacement(t, "multi");
+        assert_no_transfer_temp(t)?;
+        Ok(())
+    })
+}
+
 // OpenDAL can also list a directory prefix with a GET on the bucket. Only a
 // GET on the exact object key re-downloads the input.
 fn assert_head_without_download(t: &Fixture, key: &str) -> CommonResult<()> {

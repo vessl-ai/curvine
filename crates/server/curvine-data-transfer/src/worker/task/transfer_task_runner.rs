@@ -539,6 +539,10 @@ impl TransferTaskRunner {
             Some(reader) => reader,
             None => self.open_unified(&source_path).await?,
         };
+        if self.s3_fs_load()? {
+            let etag = reader.status().etag.clone();
+            reader = reader.with_if_match(etag);
+        }
         if !source_path.is_cv() && target_path.is_cv() {
             reader = reader.with_ufs_source(UfsReadSource::Backfill);
         }
@@ -1414,6 +1418,10 @@ impl TransferTaskRunner {
                 copied: copied.clone(),
                 deadline_ms,
                 task_timeout_ms,
+                etag: self
+                    .s3_fs_load()?
+                    .then(|| initial_source.etag.clone())
+                    .flatten(),
             };
             let rt = self.fs.clone_runtime();
             let sink = sink.clone();
@@ -1568,6 +1576,7 @@ struct SegmentContext {
     copied: Arc<AtomicI64>,
     deadline_ms: u64,
     task_timeout_ms: u64,
+    etag: Option<String>,
 }
 
 impl SegmentContext {
@@ -1637,6 +1646,7 @@ impl FanoutSink for CvFanoutSink {
                 .ufs
                 .open(&ctx.source_path)
                 .await?
+                .with_if_match(ctx.etag.clone())
                 .with_ufs_source(UfsReadSource::Backfill);
             reader.seek(off).await?;
             let mut writer = fs.open_for_write(&ctx.write_path, false).await?;

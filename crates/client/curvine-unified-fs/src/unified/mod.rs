@@ -227,6 +227,15 @@ impl UnifiedReader {
         self
     }
 
+    /// Pin subsequent reads to an observed ETag on OpenDAL-backed readers.
+    pub fn with_if_match(mut self, etag: Option<String>) -> Self {
+        #[cfg(feature = "opendal")]
+        if let Self::Opendal(reader) = &mut self {
+            reader.if_match = etag;
+        }
+        self
+    }
+
     /// Bound speculative Curvine RPCs to the caller's current file range.
     pub fn set_read_end(&mut self, end: i64) {
         match self {

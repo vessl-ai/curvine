@@ -15,6 +15,7 @@ released = threading.Event()
 unavailable = False
 flat = False
 corrupt = {}
+replace_after = {}
 reject_delete = set()
 
 
@@ -125,6 +126,7 @@ class Handler(BaseHTTPRequestHandler):
                 requests.clear()
                 responses.clear()
                 released.clear()
+                replace_after.clear()
                 unavailable = False
                 flat = False
                 result = {'ok': True}
@@ -139,6 +141,9 @@ class Handler(BaseHTTPRequestHandler):
                 result = {'ok': True}
             elif action == 'corrupt':
                 corrupt[data['key']] = data['data'].encode()
+                result = {'ok': True}
+            elif action == 'replace_after_get':
+                replace_after[data['key']] = b'\x07' * (24 * 1024 * 1024)
                 result = {'ok': True}
             elif action == 'status':
                 result = {'held': held, 'requests': requests, 'responses': responses}
@@ -193,6 +198,18 @@ class Handler(BaseHTTPRequestHandler):
                              aws_access_key_id=os.environ['MOUNT_TEST_S3_ACCESS_KEY'],
                              aws_secret_access_key=os.environ['MOUNT_TEST_S3_SECRET_KEY']).put_object(
                                  Bucket=bucket, Key=object_name, Body=corrupt[object_key])
+            replacement = None
+            if op == 'get' and 200 <= response.status < 300:
+                with state:
+                    replacement = replace_after.pop(object_key, None)
+            if replacement is not None:
+                import boto3
+                bucket, object_name = object_key.split('/', 1)
+                boto3.client('s3', endpoint_url='http://127.0.0.1:' + os.environ['S3_PROXY_UPSTREAM_PORT'],
+                             region_name='us-east-1',
+                             aws_access_key_id=os.environ['MOUNT_TEST_S3_ACCESS_KEY'],
+                             aws_secret_access_key=os.environ['MOUNT_TEST_S3_SECRET_KEY']).put_object(
+                                 Bucket=bucket, Key=object_name, Body=replacement)
             with state:
                 responses.append([op, object_key, response.status, wait])
             try:
