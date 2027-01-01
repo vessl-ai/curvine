@@ -1257,3 +1257,69 @@ mod fuse_rename_tests {
         })
     }
 }
+
+#[test]
+#[ignore = "requires disposable MinIO"]
+fn upload_without_etag_keeps_cache_without_repair_loop() -> CommonResult<()> {
+    run_proxy(false, async |t| {
+        let a = Path::from("/m/a");
+        let proxy = t.proxy.as_ref().unwrap();
+        proxy.control(r#"{"action":"no_etag","value":true}"#)?;
+        t.write(&a, DATA).await?;
+        timeout(WAIT, t.fs.wait_job_complete(&a, true)).await??;
+        t.drain().await?;
+        let before = t.fs.get_status(&a).await?;
+        assert!(before.storage_policy.both_exists());
+        {
+            let dir = t.master.fs_dir.read();
+            let inode = MasterFilesystem::resolve_file_inode(&dir, a.path(), None)?;
+            let file = inode.as_file_ref()?;
+            let ack = file.ufs_ack().unwrap();
+            assert_eq!(ack.generation, file.content_version());
+            assert!(ack.etag.is_none());
+        }
+        t.wait_free_ready(&a).await?;
+        let repairs = t.metric("free_s3_repair_count");
+        for _ in 0..3 {
+            assert_eq!(t.master.free(a.path(), false)?.inodes, 0);
+        }
+        assert!(t.master.file_status(a.path())?.storage_policy.both_exists());
+        assert!(!t
+            .fs
+            .cv()
+            .get_block_locations(&a)
+            .await?
+            .block_locs
+            .is_empty());
+        sleep(Duration::from_millis(150)).await;
+        assert_eq!(t.metric("free_s3_repair_count"), repairs);
+        assert_eq!(t.s3("read", "a"), DATA);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires disposable MinIO"]
+fn multipart_upload_keeps_etag_ack_and_frees() -> CommonResult<()> {
+    run_proxy(false, async |t| {
+        let a = Path::from("/m/multi");
+        let data = vec![5u8; 16 << 20];
+        t.write(&a, &data).await?;
+        timeout(WAIT, t.fs.wait_job_complete(&a, true)).await??;
+        t.drain().await?;
+        let proxy = t.proxy.as_ref().unwrap();
+        let log = proxy.control(r#"{"action":"status"}"#)?;
+        assert!(log.contains("uploadId="), "{log}");
+        let status = t.master.file_status("/m/multi")?;
+        assert!(status.storage_policy.both_exists());
+        assert!(
+            status.etag.is_some(),
+            "multipart acknowledgement must keep the ETag"
+        );
+        t.wait_free_ready(&a).await?;
+        assert_eq!(t.master.free(a.path(), false)?.inodes, 1);
+        assert!(t.master.file_status("/m/multi")?.storage_policy.ufs_only());
+        assert_eq!(t.s3("read", "multi").len(), data.len());
+        Ok(())
+    })
+}

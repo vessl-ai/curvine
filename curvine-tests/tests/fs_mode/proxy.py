@@ -17,6 +17,7 @@ flat = False
 corrupt = {}
 replace_after = {}
 reject_delete = set()
+strip_response_etag = False
 
 
 def body(handler):
@@ -105,7 +106,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def control(self):
-        global unavailable, flat
+        global unavailable, flat, strip_response_etag
         data = json.loads(body(self))
         action = data['action']
         with state:
@@ -129,9 +130,13 @@ class Handler(BaseHTTPRequestHandler):
                 replace_after.clear()
                 unavailable = False
                 flat = False
+                strip_response_etag = False
                 result = {'ok': True}
             elif action == 'unavailable':
                 unavailable = data['value']
+                result = {'ok': True}
+            elif action == 'no_etag':
+                strip_response_etag = data['value']
                 result = {'ok': True}
             elif action == 'flat':
                 flat = True
@@ -152,7 +157,7 @@ class Handler(BaseHTTPRequestHandler):
         reply(self, 200, json.dumps(result).encode())
 
     def handle_request(self):
-        global unavailable, flat
+        global unavailable, flat, strip_response_etag
         if self.path == '/__control__':
             return self.control()
         data = body(self)
@@ -212,8 +217,11 @@ class Handler(BaseHTTPRequestHandler):
                                  Bucket=bucket, Key=object_name, Body=replacement)
             with state:
                 responses.append([op, object_key, response.status, wait])
+            response_headers = dict(response.headers)
+            if strip_response_etag and op in ('put', 'complete'):
+                response_headers = {k: v for k, v in response_headers.items() if k.lower() != 'etag'}
             try:
-                reply(self, response.status, output, dict(response.headers))
+                reply(self, response.status, output, response_headers)
             except (BrokenPipeError, ConnectionResetError):
                 if not wait:
                     raise  # the former leader intentionally exits during a hold

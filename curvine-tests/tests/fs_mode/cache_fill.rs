@@ -56,6 +56,12 @@ fn load(t: &Fixture, key: &str, request: &str) -> TransferCommand {
     command
 }
 
+fn overwrite_load(t: &Fixture, key: &str, request: &str) -> TransferCommand {
+    let mut command = load(t, key, request);
+    command.set_overwrite(true);
+    command
+}
+
 // Keep terminal reports unacknowledged so we can dispatch another attempt of
 // the same run/task and inspect the real worker result, not a deduped job.
 async fn load_attempt(
@@ -64,11 +70,22 @@ async fn load_attempt(
     task_id: &str,
     attempt_id: u64,
 ) -> CommonResult<WorkerTaskProgress> {
+    load_attempt_with(t, key, task_id, attempt_id, true).await
+}
+
+async fn load_attempt_with(
+    t: &Fixture,
+    key: &str,
+    task_id: &str,
+    attempt_id: u64,
+    overwrite: bool,
+) -> CommonResult<WorkerTaskProgress> {
     let reports = std::net::TcpListener::bind("127.0.0.1:0")?;
     let mut conf = t.fs.conf().clone();
     conf.job.task_report_interval = Duration::from_secs(60);
     let manager = TaskManager::with_rt(t.fs.clone_runtime(), &conf, "session")?;
-    let command = load(t, key, "retry");
+    let mut command = load(t, key, "retry");
+    command.set_overwrite(overwrite);
     let target = Path::from_str(&command.target_path)?;
     let mount_info = t.fs.get_mount_info(&target).await?.unwrap();
     let accepted = manager.submit_task(TransferTaskInfo {
@@ -83,7 +100,7 @@ async fn load_attempt(
             ttl_action: mount_info.ttl_action,
             mount_info,
             create_time: 0,
-            overwrite: Some(true),
+            overwrite: Some(overwrite),
         },
         task_id: task_id.into(),
         worker: Default::default(),
@@ -226,12 +243,12 @@ fn retry_default_load_after_lost_terminal_report() -> CommonResult<()> {
         assert_eq!(t.master.file_status(path.path())?.id, before.id);
         assert_head_without_download(t, "ext")?;
         assert_eq!(
-            load_attempt(t, "ext", "other", 1).await?.state,
+            load_attempt_with(t, "ext", "other", 1, false).await?.state,
             WorkerTaskState::Failed
         );
         t.s3("put-other", "ext");
         assert_eq!(
-            load_attempt(t, "ext", "task", 3).await?.state,
+            load_attempt_with(t, "ext", "task", 3, false).await?.state,
             WorkerTaskState::Failed
         );
         assert_eq!(t.master.file_status(path.path())?.id, before.id);
@@ -540,6 +557,212 @@ fn competing_refill_rename_keeps_the_kernel_identity() -> CommonResult<()> {
         assert_eq!(t.master.file_status("/m/b")?.id, id);
         t.drain().await?;
         assert_eq!(t.s3("read", "b"), DATA);
+        Ok(())
+    })
+}
+fn assert_load_ack(t: &Fixture, path: &Path, len: i64, etag: &str) -> CommonResult<()> {
+    let dir = t.master.fs_dir.read();
+    let inode = MasterFilesystem::resolve_file_inode(&dir, path.path(), None)?;
+    let file = inode.as_file_ref()?;
+    let ack = file.ufs_ack().unwrap();
+    assert_eq!(ack.generation, file.content_version());
+    assert_eq!(ack.len, len);
+    assert_eq!(
+        ack.etag.as_deref().map(|v| v.trim_matches('"')),
+        Some(etag.trim_matches('"'))
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires disposable MinIO"]
+fn overwrite_load_replaces_a_cached_target() -> CommonResult<()> {
+    run(false, async |t| {
+        let a = Path::from("/m/a");
+        let old = t.seed(&a, false).await?;
+        assert!(old.storage_policy.both_exists());
+        let progress = load_attempt_with(t, "a", "task", 1, true).await?;
+        assert_eq!(progress.state, WorkerTaskState::Completed, "{progress:?}");
+        let new = cached(t, &a).await?;
+        assert!(new.storage_policy.both_exists());
+        assert_ne!(new.id, old.id);
+        assert!(new.content_version() > old.content_version());
+        assert_eq!(new.len, old.len);
+        assert!(
+            new.mtime > old.mtime,
+            "cached overwrite must update mtime: old={} new={}",
+            old.mtime,
+            new.mtime
+        );
+        let head = String::from_utf8(t.s3("status", "a"))?;
+        let etag = head.split_whitespace().next().unwrap().to_string();
+        assert_load_ack(t, &a, new.len, &etag)?;
+        assert_eq!(t.read(&a).await?, DATA);
+        t.wait_free_ready(&a).await?;
+        assert_eq!(t.master.free(a.path(), false)?.inodes, 1);
+        assert!(t.master.file_status(a.path())?.storage_policy.ufs_only());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires disposable MinIO"]
+fn overwrite_load_replaces_a_cached_target_with_a_longer_object() -> CommonResult<()> {
+    run(false, async |t| {
+        let a = Path::from("/m/large");
+        let old = t.seed(&a, false).await?;
+        t.s3("put-large", "large");
+        let head = String::from_utf8(t.s3("status", "large"))?;
+        let etag = head.split_whitespace().next().unwrap().to_string();
+        transfer(t, overwrite_load(t, "large", "overwrite-large")).await?;
+        let new = cached(t, &a).await?;
+        assert_eq!(new.len, 3 * 1024 * 1024);
+        assert!(new.len > old.len);
+        assert!(new.content_version() > old.content_version());
+        assert!(new.storage_policy.both_exists());
+        assert_load_ack(t, &a, new.len, &etag)?;
+        t.wait_free_ready(&a).await?;
+        assert_eq!(t.master.free(a.path(), false)?.inodes, 1);
+        assert_eq!(t.s3("read", "large").len(), new.len as usize);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires disposable MinIO"]
+fn overwrite_load_drops_staging_when_target_changes() -> CommonResult<()> {
+    run_proxy(false, async |t| {
+        let a = Path::from("/m/a");
+        t.seed(&a, false).await?;
+        let proxy = t.proxy.as_ref().unwrap();
+        proxy.control(r#"{"action":"reset"}"#)?;
+        let key = format!("{}/a", t.bucket);
+        proxy.hold_with_strip("get", &key, false)?;
+        let overwrite = load_attempt_with(t, "a", "task", 1, true);
+        let writer = async {
+            if let Err(err) = proxy.wait_held("get", &key).await {
+                proxy.release()?;
+                return Err(err);
+            }
+            t.write(&a, b"local-write").await?;
+            proxy.release()?;
+            CommonResult::Ok(())
+        };
+        let (result, wrote) = tokio::join!(overwrite, writer);
+        wrote?;
+        let progress = result?;
+        assert_eq!(progress.state, WorkerTaskState::Failed, "{progress:?}");
+        assert_no_transfer_temp(t)?;
+        assert_eq!(
+            t.master.file_status("/m/a")?.len,
+            b"local-write".len() as i64
+        );
+        assert_eq!(t.read(&a).await?, b"local-write");
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires disposable MinIO"]
+fn overwrite_load_refuses_an_unacknowledged_target() -> CommonResult<()> {
+    run_proxy(false, async |t| {
+        let a = Path::from("/m/a");
+        t.seed(&a, false).await?;
+        let proxy = t.proxy.as_ref().unwrap();
+        proxy.control(r#"{"action":"reset"}"#)?;
+        let key = format!("{}/a", t.bucket);
+        proxy.hold_with_strip("put", &key, false)?;
+        let mut writer = t.fs.cv().create(&a, true).await?;
+        writer.write(b"local-only").await?;
+        writer.complete().await?;
+        let progress = load_attempt_with(t, "a", "task", 1, true).await?;
+        assert_eq!(progress.state, WorkerTaskState::Failed, "{progress:?}");
+        assert!(progress.message.contains("already exists"), "{progress:?}");
+        assert_no_transfer_temp(t)?;
+        assert_eq!(
+            t.master.file_status("/m/a")?.len,
+            b"local-only".len() as i64
+        );
+        assert_eq!(t.read(&a).await?, b"local-only");
+        proxy.release()?;
+        t.drain().await?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires disposable MinIO"]
+fn overwrite_false_refuses_a_cached_target() -> CommonResult<()> {
+    run(false, async |t| {
+        let a = Path::from("/m/a");
+        let before = t.seed(&a, false).await?;
+        let progress = load_attempt_with(t, "a", "task", 1, false).await?;
+        assert_eq!(progress.state, WorkerTaskState::Failed, "{progress:?}");
+        assert!(progress.message.contains("already exists"), "{progress:?}");
+        let after = t.master.file_status("/m/a")?;
+        assert_eq!(
+            (after.id, after.content_version()),
+            (before.id, before.content_version())
+        );
+        assert_no_transfer_temp(t)?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires disposable MinIO"]
+fn overwrite_load_refuses_a_pending_file_rename() -> CommonResult<()> {
+    run_proxy(false, async |t| {
+        let a = Path::from("/m/a");
+        let b = Path::from("/m/b");
+        t.seed(&a, false).await?;
+        t.s3("put", "b");
+        t.s3("directory", "blocked");
+        t.write(&Path::from("/m/blocked"), DATA).await?;
+        t.fs.rename(&a, &b).await?;
+        let moved = t.master.file_status("/m/b")?;
+        let required =
+            u64::from_le_bytes(moved.x_attr["\0curvine.ufs_op_id"].as_slice().try_into()?);
+        assert!(t.master.fs_dir.read().committed_ufs_applied() < required);
+        let progress = load_attempt_with(t, "b", "task", 1, true).await?;
+        assert_eq!(progress.state, WorkerTaskState::Failed, "{progress:?}");
+        assert_no_transfer_temp(t)?;
+        assert_eq!(t.read(&b).await?, DATA);
+        assert_eq!(t.s3("read", "b"), b"replaced");
+        t.s3("remove", "blocked/");
+        t.drain().await?;
+        assert_eq!(t.s3("read", "b"), DATA);
+        assert_eq!(t.s3("read", "a"), b"not found");
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires disposable MinIO"]
+fn overwrite_load_refuses_a_pending_directory_rename() -> CommonResult<()> {
+    run_proxy(false, async |t| {
+        let dir = Path::from("/m/d");
+        let moved_dir = Path::from("/m/d2");
+        let file = Path::from("/m/d/a");
+        let moved_file = Path::from("/m/d2/a");
+        t.seed(&file, false).await?;
+        t.s3("put", "d2/a");
+        t.s3("directory", "blocked");
+        t.write(&Path::from("/m/blocked"), DATA).await?;
+        t.fs.rename(&dir, &moved_dir).await?;
+        let moved = t.master.file_status("/m/d2")?;
+        let required =
+            u64::from_le_bytes(moved.x_attr["\0curvine.ufs_op_id"].as_slice().try_into()?);
+        assert!(t.master.fs_dir.read().committed_ufs_applied() < required);
+        let progress = load_attempt_with(t, "d2/a", "task", 1, true).await?;
+        assert_eq!(progress.state, WorkerTaskState::Failed, "{progress:?}");
+        assert_no_transfer_temp(t)?;
+        assert_eq!(t.read(&moved_file).await?, DATA);
+        assert_eq!(t.s3("read", "d2/a"), b"replaced");
+        t.s3("remove", "blocked/");
+        t.drain().await?;
+        assert_eq!(t.s3("read", "d2/a"), DATA);
+        assert_eq!(t.s3("read", "d/a"), b"not found");
         Ok(())
     })
 }

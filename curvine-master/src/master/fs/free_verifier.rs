@@ -59,6 +59,6 @@ impl FreeVerifier {
             && ack
                 .etag
                 .as_ref()
-                .is_none_or(|etag| status.etag.as_ref() == Some(etag)))
+                .is_some_and(|etag| status.etag.as_ref() == Some(etag)))
     }
 }

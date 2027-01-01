@@ -1184,11 +1184,7 @@ impl MasterFilesystem {
         let ack = file
             .ufs_ack()
             .ok_or_else(|| FsError::in_progress_msg("S3 upload has not been acknowledged"))?;
-        if ack.generation != file.content_version()
-            || ack.len != file.len
-            || ack.ufs_mtime != file.storage_policy.ufs_mtime
-            || ack.op_id < inode.last_ufs_op_id()
-        {
+        if file.current_ack(inode.last_ufs_op_id()).is_none() || ack.etag.is_none() {
             return Ok(None);
         }
         if (LocalTime::mills() as i64).saturating_sub(ack.ack_ms) < self.free_grace_ms() as i64 {
@@ -1449,6 +1445,22 @@ impl MasterFilesystem {
                         ));
                     }
                     return Err(FsError::in_progress_msg("rename requires a cache refill"));
+                }
+            }
+        }
+
+        if flags.contains(RenameFlags::CACHE_FILL) {
+            if let Some(dst) = dst_inp.get_last_inode() {
+                if dst.as_file_ref().is_ok_and(|old| !old.ufs_only()) {
+                    let op_id = dst_inp
+                        .inodes
+                        .iter()
+                        .map(|i| i.last_ufs_op_id())
+                        .max()
+                        .unwrap_or_default();
+                    if fs_dir.committed_ufs_applied() < op_id {
+                        return Err(FsError::file_exists(dst_inp.path()));
+                    }
                 }
             }
         }

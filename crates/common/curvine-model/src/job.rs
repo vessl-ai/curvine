@@ -194,8 +194,58 @@ impl WorkerTaskProgress {
 
 #[cfg(test)]
 mod tests {
-    use super::WorkerTaskProgress;
+    use super::{TransferJobInfo, TransferTaskInfo, TransferTaskReportInfo, WorkerTaskProgress};
+    use crate::{FileStatus, MountInfo, StorageType, TtlAction, WorkerAddress};
     use curvine_runtime::common::ByteUnit;
+
+    #[test]
+    fn file_status_serde_skips_ufs_ack_generation() {
+        let mut status = FileStatus {
+            ufs_ack_generation: Some(7),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(!json.contains("ufs_ack_generation"), "{json}");
+
+        let mut info = TransferTaskInfo {
+            job: TransferJobInfo {
+                job_id: "job".to_string(),
+                source_path: "source".to_string(),
+                target_path: "target".to_string(),
+                block_size: 4096,
+                replicas: 1,
+                storage_type: StorageType::default(),
+                ttl_ms: 0,
+                ttl_action: TtlAction::default(),
+                mount_info: MountInfo::default(),
+                create_time: 0,
+                overwrite: None,
+            },
+            task_id: "task".to_string(),
+            worker: WorkerAddress::default(),
+            source_path: "source".to_string(),
+            target_path: "target".to_string(),
+            create_time: 0,
+            source_read_plan_json: String::new(),
+            source_meta: status.clone(),
+            transfer_report: Some(TransferTaskReportInfo {
+                run_id: 7,
+                attempt_id: 2,
+                worker_id: 1,
+                worker_session_id: "session".to_string(),
+                report_target: String::new(),
+                report_endpoints: Vec::new(),
+            }),
+        };
+        let plain = bincode::serialize(&info).unwrap();
+        let decoded: TransferTaskInfo = bincode::deserialize(&plain).unwrap();
+        assert_eq!(decoded.transfer_report.unwrap().run_id, 7);
+
+        info.source_meta.ufs_ack_generation = Some(9);
+        assert_eq!(bincode::serialize(&info).unwrap(), plain);
+        status.ufs_ack_generation = None;
+        assert_eq!(serde_json::to_string(&status).unwrap(), json);
+    }
 
     #[test]
     fn progress_string_caps_loaded_bytes_at_total() {

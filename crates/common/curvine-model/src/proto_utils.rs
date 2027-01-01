@@ -251,6 +251,7 @@ impl ProtoUtils {
             ctime: has_ctime.then_some(ctime),
             content_version: (version != 0).then_some(version),
             etag: status.etag,
+            ufs_ack_generation: status.ufs_ack_generation,
         }
     }
 
@@ -289,6 +290,7 @@ impl ProtoUtils {
             nlink: status.nlink,
             target: status.target,
             etag: status.etag,
+            ufs_ack_generation: status.ufs_ack_generation,
         }
     }
 

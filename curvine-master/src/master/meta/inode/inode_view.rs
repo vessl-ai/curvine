@@ -638,6 +638,9 @@ impl InodeView {
                     } else {
                         None
                     },
+                    ufs_ack_generation: f
+                        .current_ack(self.last_ufs_op_id())
+                        .map(|ack| ack.generation),
                     owner: acl.owner.to_owned(),
                     group: acl.group.to_owned(),
                     mode: acl.mode,
@@ -664,6 +667,7 @@ impl InodeView {
                     x_attr: d.features.x_attr.clone(),
                     storage_policy: d.storage_policy.clone(),
                     etag: None,
+                    ufs_ack_generation: None,
                     owner: acl.owner.to_owned(),
                     group: acl.group.to_owned(),
                     mode: acl.mode,
