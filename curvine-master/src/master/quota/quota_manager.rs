@@ -22,7 +22,7 @@ use crate::master::quota::eviction::types::EvictPlan;
 use crate::master::quota::eviction::EvictionConf;
 use crate::master::Master;
 use curvine_error::FsError;
-use curvine_model::FilesystemInfo;
+use curvine_model::{FilesystemInfo, TtlAction};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use parking_lot::RwLock;
 use std::collections::HashSet;
@@ -276,7 +276,12 @@ fn execute_eviction_step(
         for &inode_id in inode_ids {
             match fs_guard.store.get_inode(inode_id, None) {
                 Ok(Some(InodeView::File(f))) => {
-                    let planned = if f.nlink() <= 1 { f.len.max(0) } else { 0 };
+                    let planned =
+                        if f.nlink() <= 1 && f.storage_policy.ttl_action == TtlAction::Delete {
+                            f.len.max(0)
+                        } else {
+                            0
+                        };
                     file_inode_ids.push((inode_id, planned));
                 }
                 // A missing inode is already gone; drop it from the evictor.
@@ -588,6 +593,93 @@ mod tests {
         fs.scan_pending_trash(usize::MAX, None)
             .map(|page| page.paths)
             .unwrap_or_default()
+    }
+
+    fn create_expired_free_file(fs: &MasterFilesystem, path: &str, block_len: i64) -> (i64, i64) {
+        let mut worker = curvine_model::WorkerInfo::default();
+        worker.address.worker_id = 100;
+        fs.add_test_worker(worker);
+        let opts = CreateFileOptsBuilder::new()
+            .create_parent(true)
+            .replicas(1)
+            .ttl_ms(1)
+            .ttl_action(TtlAction::Free)
+            .build();
+        fs.create_with_opts(path, opts, OpenFlags::new_create().set_overwrite(true))
+            .unwrap();
+        let block = fs
+            .add_block(
+                path,
+                None,
+                curvine_model::ClientAddress::default(),
+                vec![],
+                vec![],
+                0,
+                None,
+            )
+            .unwrap();
+        let block_id = block.block.id;
+        let commit = curvine_model::CommitBlock {
+            block_id,
+            block_len,
+            locations: vec![curvine_model::BlockLocation::with_id(100)],
+        };
+        fs.complete_file(
+            path,
+            None,
+            block_len,
+            vec![commit],
+            "",
+            false,
+            Some(curvine_model::SetAttrOpts {
+                mtime: Some(1),
+                atime: Some(1),
+                ufs_mtime: Some(1_000),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        (fs.file_status(path).unwrap().id, block_id)
+    }
+
+    #[test]
+    fn eviction_free_with_no_released_bytes_does_not_consume_target() {
+        let fs = test_fs("evict-free-zero", false);
+        let (cold, cold_block) = create_expired_free_file(&fs, "/evict/cold.log", 4096);
+        fs.fs_dir
+            .write()
+            .block_report(vec![(
+                false,
+                cold_block,
+                curvine_model::BlockLocation::with_id(100),
+            )])
+            .unwrap();
+        let (hot, _) = create_expired_free_file(&fs, "/evict/hot.log", 4096);
+
+        let conf = eviction_conf(1, 0);
+        let evictor = LRUEvictor::new(conf.clone());
+        evictor.on_access(cold);
+        evictor.on_access(hot);
+        let executor = InodeTtlExecutor::with_managers(fs.clone());
+        let mut plan = plan_with_target(4096);
+        let (examined, reclaimed) = run_eviction_plan(&fs, &evictor, &executor, &conf, &mut plan);
+
+        assert_eq!(
+            examined, 2,
+            "the scan must continue past the zero-byte free"
+        );
+        assert_eq!(reclaimed, 4096);
+        assert!(fs
+            .file_status("/evict/cold.log")
+            .unwrap()
+            .storage_policy
+            .ufs_only());
+        assert!(fs
+            .file_status("/evict/hot.log")
+            .unwrap()
+            .storage_policy
+            .ufs_only());
+        assert_eq!(plan.target_free_bytes, 0);
     }
 
     // The byte target must be reachable from staged victims alone. Counting only
