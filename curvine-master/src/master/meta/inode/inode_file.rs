@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::Debug;
 
-pub const INTERNAL_UFS_ACK: &str = "\0curvine.ufs_ack";
+pub use curvine_model::INTERNAL_UFS_ACK;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UfsAck {
@@ -40,6 +40,8 @@ pub struct UfsAck {
     pub ack_ms: i64,
     #[serde(default)]
     pub op_id: u64,
+    #[serde(default)]
+    pub verified: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,6 +308,17 @@ impl InodeFile {
             .x_attr
             .get(INTERNAL_UFS_ACK)
             .and_then(|bytes| serde_json::from_slice(bytes).ok())
+    }
+
+    pub fn current_ack(&self, last_op_id: u64) -> Option<UfsAck> {
+        self.ufs_ack().filter(|ack| {
+            ack.generation == self.content_version()
+                && ack.len == self.len
+                && ack.ufs_mtime == self.storage_policy.ufs_mtime
+                && ack.op_id >= last_op_id
+                && ack.verified
+                && ack.etag.is_some()
+        })
     }
 
     pub(crate) fn advance_content_version(&mut self) {

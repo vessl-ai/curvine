@@ -698,3 +698,114 @@ fn cache_invalidation_detaches_ufs_free_file_from_ttl_index() {
         "a UFS-only Free file must leave the index while the Delete file stays"
     );
 }
+
+fn free_file_with_block(fs: &MasterFilesystem, path: &str, block_len: i64) -> (i64, i64) {
+    let mut worker = WorkerInfo::default();
+    worker.address.worker_id = 100;
+    fs.add_test_worker(worker);
+    let opts = CreateFileOptsBuilder::new()
+        .create_parent(true)
+        .replicas(1)
+        .ttl_ms(60_000)
+        .ttl_action(TtlAction::Free)
+        .build();
+    fs.create_with_opts(path, opts, OpenFlags::new_create().set_overwrite(true))
+        .unwrap();
+    let block = fs
+        .add_block(
+            path,
+            None,
+            curvine_model::ClientAddress::default(),
+            vec![],
+            vec![],
+            0,
+            None,
+        )
+        .unwrap();
+    let block_id = block.block.id;
+    let commit = curvine_model::CommitBlock {
+        block_id,
+        block_len,
+        locations: vec![curvine_model::BlockLocation::with_id(100)],
+    };
+    fs.complete_file(
+        path,
+        None,
+        block_len,
+        vec![commit],
+        "",
+        false,
+        Some(SetAttrOpts {
+            mtime: Some(1),
+            atime: Some(1),
+            ufs_mtime: Some(1_000),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    (fs.file_status(path).unwrap().id, block_id)
+}
+
+#[test]
+fn ttl_free_reports_actual_freed_bytes_for_a_file() {
+    use crate::master::meta::inode::ttl::InodeTtlExecutor;
+
+    let fs = ttl_test_fs("ttl-free-bytes-file");
+    let (freed_id, _) = free_file_with_block(&fs, "/ttl/freed.log", 4096);
+    let (lost_id, lost_block) = free_file_with_block(&fs, "/ttl/lost.log", 4096);
+    fs.fs_dir
+        .write()
+        .block_report(vec![(
+            false,
+            lost_block,
+            curvine_model::BlockLocation::with_id(100),
+        )])
+        .unwrap();
+
+    let executor = InodeTtlExecutor::with_managers(fs.clone());
+    let (handled, _, bytes) = executor.execute_by_id(freed_id).unwrap();
+    assert!(handled);
+    assert_eq!(bytes, 4096);
+    assert!(fs
+        .file_status("/ttl/freed.log")
+        .unwrap()
+        .storage_policy
+        .ufs_only());
+    let (_, _, again) = executor.execute_by_id(freed_id).unwrap();
+    assert_eq!(again, 0, "an already freed file reports zero bytes");
+
+    let (handled, _, bytes) = executor.execute_by_id(lost_id).unwrap();
+    assert!(handled);
+    assert_eq!(bytes, 0, "blocks without locations release zero bytes");
+}
+
+#[test]
+fn ttl_free_reports_the_sum_of_directory_bytes() {
+    use crate::master::meta::inode::ttl::InodeTtlExecutor;
+
+    let fs = ttl_test_fs("ttl-free-bytes-dir");
+    fs.mkdir("/ttl/d", true).unwrap();
+    free_file_with_block(&fs, "/ttl/d/a.log", 4096);
+    free_file_with_block(&fs, "/ttl/d/b.log", 8192);
+    fs.set_attr(
+        "/ttl/d",
+        SetAttrOpts {
+            mtime: Some(1),
+            atime: Some(1),
+            ttl_ms: Some(1),
+            ttl_action: Some(TtlAction::Free),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let dir_id = fs.file_status("/ttl/d").unwrap().id;
+    let executor = InodeTtlExecutor::with_managers(fs.clone());
+    let (handled, _, bytes) = executor.execute_by_id(dir_id).unwrap();
+    assert!(handled);
+    assert_eq!(bytes, 4096 + 8192);
+    for path in ["/ttl/d/a.log", "/ttl/d/b.log"] {
+        assert!(fs.file_status(path).unwrap().storage_policy.ufs_only());
+    }
+    let (_, _, again) = executor.execute_by_id(dir_id).unwrap();
+    assert_eq!(again, 0, "an already freed directory reports zero bytes");
+}

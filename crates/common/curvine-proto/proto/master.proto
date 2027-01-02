@@ -404,6 +404,7 @@ message SetAttrOptsProto {
     repeated string remove_x_attr = 11;
     optional int64 ufs_mtime = 12;
     optional string ufs_etag = 13;
+    optional bool ufs_etag_verified = 14;
 }
 
 message SetAttrRequest {

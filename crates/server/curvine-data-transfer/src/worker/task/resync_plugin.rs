@@ -204,6 +204,7 @@ impl ResyncExecutor {
         let created = client.create_with_opts(path, opts, overwrite).await?;
         if let Some(status) = verified {
             let mut attrs = SetAttrOptsBuilder::new().ufs_mtime(status.mtime).build();
+            attrs.ufs_etag_verified = status.etag.is_some();
             attrs.ufs_etag = status.etag;
             client
                 .set_attr_if_current(path, attrs, Some(&created))

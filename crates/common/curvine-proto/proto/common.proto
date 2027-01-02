@@ -80,6 +80,7 @@ message FileStatusProto {
     optional int64 ctime = 20; // Metadata change time in milliseconds
     optional uint64 content_version = 21; // Write-back generation within this inode
     optional string etag = 22; // Object-store entity tag, when supplied by the backend
+    optional uint64 ufs_ack_generation = 23; // Acknowledged content version, when present
 }
 
 // Describe the worker address information.

@@ -23,6 +23,7 @@ use std::collections::HashMap;
 // collide with a user-visible extended attribute.
 pub const INTERNAL_CTIME_XATTR: &str = "\0curvine.ctime";
 pub const INTERNAL_CONTENT_VERSION: &str = "\0curvine.content_version";
+pub const INTERNAL_UFS_ACK: &str = "\0curvine.ufs_ack";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct FileStatus {
@@ -52,6 +53,8 @@ pub struct FileStatus {
     pub target: Option<String>,
     #[serde(skip)]
     pub etag: Option<String>,
+    #[serde(skip)]
+    pub ufs_ack_generation: Option<u64>,
 }
 
 impl FileStatus {

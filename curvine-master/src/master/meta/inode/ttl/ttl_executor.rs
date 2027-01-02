@@ -202,13 +202,9 @@ impl InodeTtlExecutor {
                 Ok((true, inode, reclaimed))
             }
             TtlAction::Free => {
-                let reclaimed = match &inode {
-                    InodeView::File(f) => f.len.max(0),
-                    _ => 0,
-                };
-                self.filesystem.free_for_ttl(&path)?;
+                let result = self.filesystem.free_for_ttl(&path)?;
                 debug!("ttl free {} {:?}", path, inode);
-                Ok((true, inode, reclaimed))
+                Ok((true, inode, result.bytes))
             }
 
             _ => Ok((true, inode, 0)),

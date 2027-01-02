@@ -28,8 +28,8 @@ use curvine_error::{MAX_FILE_BLOCKS, MAX_FILE_SIZE};
 use curvine_model::{
     BlockLocation, CommitBlock, CreateFileOpts, ExtendedBlock, FileAllocOpts, FileLock, FileStatus,
     FileType, FreeResult, LeaderSnapshotInfo, ListOptions, ListResult, MkdirOpts, MountInfo,
-    RenameFlags, SetAttrOpts, TrashEntry, TtlAction, WorkerAddress, INTERNAL_CTIME_XATTR,
-    TRANSFER_TEMP_XATTR,
+    RenameFlags, SetAttrOpts, TrashEntry, TtlAction, WorkerAddress, INTERNAL_CONTENT_VERSION,
+    INTERNAL_CTIME_XATTR, TRANSFER_TEMP_XATTR,
 };
 use curvine_raft::proto::raft::AppliedIndex;
 use curvine_runtime::common::{LocalTime, TimeSpent};
@@ -744,22 +744,42 @@ impl FsDir {
             if let Some(dst) = dst_inp.get_last_inode() {
                 let old = dst.as_file_ref()?;
                 let expected = dst.to_file_status(dst_inp.path())?.refill_token();
+                let ufs_refill = old.ufs_only();
+                let ack_ready = ufs_refill || old.current_ack(dst.last_ufs_op_id()).is_some();
                 if old.file_type != FileType::File
-                    || !old.ufs_only()
                     || !old.is_complete()
                     || !file.is_complete()
-                    || file.len != old.len
                     || !file.data_exists()
                     || token.as_ref() != Some(&expected)
+                    || (ufs_refill && file.len != old.len)
+                    || (!ufs_refill && (!old.storage_policy.both_exists() || !ack_ready))
                 {
                     return Err(FsError::file_exists(dst_inp.path()));
                 }
-                // Keep the staging inode's block ownership, but the logical
-                // file's metadata, including its acknowledgement and version.
-                file.features = old.features.clone();
-                file.storage_policy = old.storage_policy.clone();
-                file.storage_policy.state = curvine_model::StorageState::Both;
-                file.mtime = old.mtime;
+                if ufs_refill {
+                    // Keep the staging inode's block ownership, but the logical
+                    // file's metadata, including its acknowledgement and version.
+                    file.features = old.features.clone();
+                    file.storage_policy = old.storage_policy.clone();
+                    file.storage_policy.state = curvine_model::StorageState::Both;
+                    file.mtime = old.mtime;
+                } else {
+                    // Replacing a cached copy is a new content version pending
+                    // its acknowledgement from the replacement object.
+                    let version = old.content_version() + 1;
+                    let id = file.id;
+                    file.features.x_attr.remove(INTERNAL_UFS_ACK);
+                    file.features.x_attr.insert(
+                        INTERNAL_CONTENT_VERSION.to_string(),
+                        version.to_le_bytes().to_vec(),
+                    );
+                    file.features.x_attr.insert(
+                        TRANSFER_TEMP_XATTR.to_string(),
+                        [id.to_le_bytes(), version.to_le_bytes()].concat(),
+                    );
+                    file.storage_policy = old.storage_policy.clone();
+                    file.storage_policy.state = curvine_model::StorageState::Cv;
+                }
                 file.atime = mtime;
             } else if token.as_deref() != Some(&[1]) {
                 // Only a load of an external object can introduce a new name.

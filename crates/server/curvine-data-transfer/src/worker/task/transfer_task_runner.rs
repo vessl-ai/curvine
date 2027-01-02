@@ -23,8 +23,8 @@ use curvine_fs_api::{FileSystem, FsKind, Path, Reader, UfsReadSource, Writer};
 use curvine_model::{transfer_failure_is_retryable, transfer_failure_message};
 use curvine_model::{
     CreateFileOpts, CreateFileOptsBuilder, FileAllocOpts, FileStatus, SetAttrOpts,
-    SetAttrOptsBuilder, TtlAction, WorkerTaskProgress, WorkerTaskState, SOURCE_OPEN_EMPTY_MARKER,
-    TRANSFER_TEMP_PATH_MARKER, TRANSFER_TEMP_XATTR,
+    SetAttrOptsBuilder, TtlAction, WorkerTaskProgress, WorkerTaskState, INTERNAL_CONTENT_VERSION,
+    SOURCE_OPEN_EMPTY_MARKER, TRANSFER_TEMP_PATH_MARKER, TRANSFER_TEMP_XATTR,
 };
 use curvine_runtime::common::{LocalTime, TimeSpent};
 use curvine_runtime::runtime::{JoinHandle, RpcRuntime};
@@ -351,13 +351,19 @@ impl TransferTaskRunner {
             let status = self.get_ufs()?.get_status(&stream.final_path).await?;
             let mut attrs = self.cv_commit_attr_opts(status.mtime, false);
             if FsKind::from_scheme_opt(stream.final_path.scheme()) == FsKind::S3 {
-                let receipt = stream.writer.status().etag.as_ref();
+                let receipt = stream.writer.status().etag.as_deref();
+                let head = status.etag.as_deref();
                 if status.len != copied_bytes
-                    || receipt.is_some_and(|tag| Some(tag) != status.etag.as_ref())
+                    || receipt.is_some_and(|tag| head.is_some_and(|head| head != tag))
                 {
                     return err_box!("S3 object changed before upload acknowledgement");
                 }
-                attrs.ufs_etag = status.etag;
+                if let (Some(tag), Some(head)) = (receipt, head) {
+                    if tag == head {
+                        attrs.ufs_etag = Some(tag.to_owned());
+                        attrs.ufs_etag_verified = true;
+                    }
+                }
                 self.fs
                     .fs_client()
                     .set_attr_if_current(stream.reader.path(), attrs, Some(stream.reader.status()))
@@ -767,11 +773,24 @@ impl TransferTaskRunner {
                         self.ensure_not_canceled()?;
                         self.task.set_loaded_size(source.len);
                         self.finish_load(&target, source, Some(&old)).await?;
-                    } else if !self.is_committed_transfer_output(&old, source, Some(&target)) {
+                        self.update_progress0(source.len, source.len, true).await?;
+                        return Ok(None);
+                    }
+                    if self.is_committed_transfer_output(&old, source, Some(&target)) {
+                        self.update_progress0(source.len, source.len, true).await?;
+                        return Ok(None);
+                    }
+                    let overwrite = self.task.info.job.overwrite.unwrap_or(false);
+                    if !overwrite
+                        || !old.storage_policy.both_exists()
+                        || old.ufs_ack_generation != Some(old.content_version())
+                    {
                         return Err(FsError::file_exists(target.full_path()));
                     }
-                    self.update_progress0(source.len, source.len, true).await?;
-                    return Ok(None);
+                    opts.x_attr
+                        .insert(TRANSFER_TEMP_XATTR.into(), old.refill_token());
+                    opts.x_attr
+                        .insert(PENDING_LOAD_XATTR.into(), self.load_receipt(source)?);
                 }
                 Err(FsError::FileNotFound(_)) => {
                     opts.x_attr
@@ -833,12 +852,15 @@ impl TransferTaskRunner {
             .get_status(&Path::from_str(&self.task.info.source_path)?)
             .await?;
         let staged = self.fs.get_status(temp).await?;
+        let cached_overwrite = old
+            .as_ref()
+            .is_some_and(|old| !old.storage_policy.ufs_only());
         if fresh.len != source.len
             || fresh.mtime != source.mtime
             || fresh.etag != source.etag
             || !staged.is_complete
             || staged.len != source.len
-            || (old.is_none()
+            || ((old.is_none() || cached_overwrite)
                 && !xattr_equals(&staged, PENDING_LOAD_XATTR, &self.load_receipt(source)?))
         {
             return err_box!("S3 load changed before publication of {}", path);
@@ -848,6 +870,13 @@ impl TransferTaskRunner {
         let id = staged.id;
         let mut expected = old.unwrap_or(staged);
         expected.id = id;
+        if cached_overwrite {
+            let version = expected.content_version() + 1;
+            expected.x_attr.insert(
+                INTERNAL_CONTENT_VERSION.to_string(),
+                version.to_le_bytes().to_vec(),
+            );
+        }
         Ok((CommitTarget::RenameTemp, Some(expected)))
     }
 
@@ -860,6 +889,7 @@ impl TransferTaskRunner {
         let mut attrs = self.cv_commit_attr_opts(source.mtime, true);
         if let Some(old) = expected {
             attrs.ufs_etag = source.etag.clone();
+            attrs.ufs_etag_verified = source.etag.is_some();
             if old.storage_policy.ufs_only() {
                 attrs.ttl_ms = None;
                 attrs.ttl_action = None;
@@ -1323,12 +1353,24 @@ impl TransferTaskRunner {
                 return self.finish_canceled().await;
             }
             let overwrite = self.task.info.job.overwrite.unwrap_or(false);
-            let (commit, expected) = self
+            let (commit, expected) = match self
                 .validate_cv_commit_target(&write_path, target_path, initial_source, overwrite)
-                .await?;
+                .await
+            {
+                Ok(value) => value,
+                Err(err) => {
+                    self.remove_fanout_output(&sink, &write_path, target_path)
+                        .await;
+                    return Err(err);
+                }
+            };
             match commit {
                 CommitTarget::RenameTemp => {
-                    sink.publish(&write_path, target_path).await?;
+                    if let Err(err) = sink.publish(&write_path, target_path).await {
+                        self.remove_fanout_output(&sink, &write_path, target_path)
+                            .await;
+                        return Err(err);
+                    }
                     self.finish_load(target_path, initial_source, expected.as_ref())
                         .await?;
                 }
