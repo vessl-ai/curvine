@@ -405,6 +405,8 @@ pub struct SetAttrOpts {
     // RPC-only; the durable receipt is in add_x_attr. Keep legacy bincode layout.
     #[serde(skip)]
     pub ufs_etag: Option<String>,
+    #[serde(skip)]
+    pub ufs_etag_verified: bool,
 }
 
 impl SetAttrOpts {
@@ -429,6 +431,7 @@ impl SetAttrOpts {
             remove_x_attr: vec![],
             ufs_mtime: None,
             ufs_etag: None,
+            ufs_etag_verified: false,
         }
     }
 }
@@ -554,6 +557,7 @@ impl SetAttrOptsBuilder {
             remove_x_attr: self.remove_x_attr,
             ufs_mtime: self.ufs_mtime,
             ufs_etag: self.ufs_etag,
+            ufs_etag_verified: false,
         }
     }
 }

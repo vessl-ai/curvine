@@ -63,6 +63,7 @@ fn set_attr_opts() -> SetAttrOpts {
         remove_x_attr: vec!["user.old".to_string()],
         ufs_mtime: Some(1_300),
         ufs_etag: None,
+        ufs_etag_verified: false,
     }
 }
 

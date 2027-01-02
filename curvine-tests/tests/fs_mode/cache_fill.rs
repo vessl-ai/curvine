@@ -560,6 +560,41 @@ fn competing_refill_rename_keeps_the_kernel_identity() -> CommonResult<()> {
         Ok(())
     })
 }
+fn ack_json(t: &Fixture, path: &Path) -> CommonResult<String> {
+    let dir = t.master.fs_dir.read();
+    let inode = MasterFilesystem::resolve_file_inode(&dir, path.path(), None)?;
+    let ack = inode.as_file_ref()?.ufs_ack().unwrap();
+    Ok(String::from_utf8(
+        curvine_runtime::common::SerdeUtils::serialize_json(&ack)?,
+    )?)
+}
+
+fn legacy_ack_json(t: &Fixture, path: &Path) -> CommonResult<Vec<u8>> {
+    let dir = t.master.fs_dir.read();
+    let inode = MasterFilesystem::resolve_file_inode(&dir, path.path(), None)?;
+    let ack = inode.as_file_ref()?.ufs_ack().unwrap();
+    let etag = String::from_utf8(curvine_runtime::common::SerdeUtils::serialize_json(
+        &ack.etag,
+    )?)?;
+    Ok(format!(
+        r#"{{"generation":{},"len":{},"ufs_mtime":{},"etag":{},"ack_ms":{},"op_id":{}}}"#,
+        ack.generation, ack.len, ack.ufs_mtime, etag, ack.ack_ms, ack.op_id
+    )
+    .into_bytes())
+}
+
+fn store_legacy_ack(t: &Fixture, path: &Path) -> CommonResult<()> {
+    let status = t.master.file_status(path.path())?;
+    let bytes = legacy_ack_json(t, path)?;
+    let mut fs_dir = t.master.fs_dir.write();
+    let inode = MasterFilesystem::resolve_file_inode(&fs_dir, path.path(), Some(status.id))?;
+    let opts = curvine_model::SetAttrOptsBuilder::new()
+        .add_x_attr(curvine_model::INTERNAL_UFS_ACK, bytes)
+        .build();
+    fs_dir.unprotected_set_attr(inode, opts)?;
+    Ok(())
+}
+
 fn assert_load_ack(t: &Fixture, path: &Path, len: i64, etag: &str) -> CommonResult<()> {
     let dir = t.master.fs_dir.read();
     let inode = MasterFilesystem::resolve_file_inode(&dir, path.path(), None)?;
@@ -763,6 +798,193 @@ fn overwrite_load_refuses_a_pending_directory_rename() -> CommonResult<()> {
         t.drain().await?;
         assert_eq!(t.s3("read", "d2/a"), DATA);
         assert_eq!(t.s3("read", "d/a"), b"not found");
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires disposable MinIO"]
+fn overwrite_load_refuses_a_legacy_ack() -> CommonResult<()> {
+    run(false, async |t| {
+        let a = Path::from("/m/a");
+        t.seed(&a, false).await?;
+        store_legacy_ack(t, &a)?;
+        let before = t.master.file_status("/m/a")?;
+        assert!(before.storage_policy.both_exists());
+        assert_eq!(
+            t.master.free("/m/a", false)?.inodes,
+            0,
+            "legacy ack must not free"
+        );
+        assert!(t.master.file_status("/m/a")?.storage_policy.both_exists());
+        assert!(!t
+            .fs
+            .cv()
+            .get_block_locations(&a)
+            .await?
+            .block_locs
+            .is_empty());
+        let progress = load_attempt_with(t, "a", "task", 1, true).await?;
+        assert_eq!(progress.state, WorkerTaskState::Failed, "{progress:?}");
+        assert_no_transfer_temp(t)?;
+        assert_eq!(t.master.file_status("/m/a")?.len, before.len);
+        assert_eq!(t.read(&a).await?, DATA);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires disposable MinIO"]
+fn overwrite_load_refuses_an_unverified_set_attr_ack() -> CommonResult<()> {
+    run(false, async |t| {
+        let a = Path::from("/m/a");
+        let before = t.seed(&a, false).await?;
+        let opts = curvine_model::SetAttrOptsBuilder::new()
+            .ufs_mtime(before.storage_policy.ufs_mtime)
+            .ufs_etag(before.etag.clone())
+            .build();
+        t.master.set_attr_if_current(
+            "/m/a",
+            opts,
+            Some(before.id),
+            Some(before.content_version()),
+        )?;
+        t.drain().await?;
+        t.wait_free_ready(&a).await?;
+        assert!(!t
+            .fs
+            .cv()
+            .get_block_locations(&a)
+            .await?
+            .block_locs
+            .is_empty());
+        assert_eq!(
+            t.master.free("/m/a", false)?.inodes,
+            0,
+            "unverified SetAttr ack must not free"
+        );
+        assert!(t.master.file_status("/m/a")?.storage_policy.both_exists());
+        let progress = load_attempt_with(t, "a", "task", 1, true).await?;
+        assert_eq!(progress.state, WorkerTaskState::Failed, "{progress:?}");
+        assert_no_transfer_temp(t)?;
+        assert_eq!(t.read(&a).await?, DATA);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires disposable MinIO"]
+fn overwrite_load_refuses_an_unverified_upload() -> CommonResult<()> {
+    run_proxy(false, async |t| {
+        let a = Path::from("/m/a");
+        let proxy = t.proxy.as_ref().unwrap();
+        proxy.control(r#"{"action":"no_etag","value":true}"#)?;
+        t.write(&a, DATA).await?;
+        timeout(WAIT, t.fs.wait_job_complete(&a, true)).await??;
+        t.drain().await?;
+        t.wait_free_ready(&a).await?;
+        let repairs = t.metric("free_s3_repair_count");
+        assert_eq!(t.master.free(a.path(), false)?.inodes, 0);
+        sleep(Duration::from_millis(150)).await;
+        assert_eq!(t.metric("free_s3_repair_count"), repairs);
+        assert!(t.master.file_status(a.path())?.storage_policy.both_exists());
+        assert_eq!(t.read(&a).await?, DATA);
+
+        let progress = load_attempt_with(t, "a", "task", 1, true).await?;
+        assert_eq!(progress.state, WorkerTaskState::Failed, "{progress:?}");
+        assert_no_transfer_temp(t)?;
+        assert_eq!(t.read(&a).await?, DATA);
+
+        t.s3("put", "a");
+        let progress = load_attempt_with(t, "a", "task", 2, true).await?;
+        assert_eq!(progress.state, WorkerTaskState::Failed, "{progress:?}");
+        assert_no_transfer_temp(t)?;
+        assert!(t.master.file_status(a.path())?.storage_policy.both_exists());
+        assert_eq!(t.master.file_status(a.path())?.len, DATA.len() as i64);
+        assert_eq!(t.read(&a).await?, DATA);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires disposable MinIO"]
+fn cv_load_of_legacy_ack_writes_verified_ack() -> CommonResult<()> {
+    run(false, async |t| {
+        let a = Path::from("/m/a");
+        t.seed(&a, false).await?;
+        assert_eq!(t.master.free(a.path(), false)?.inodes, 1);
+        assert!(t.master.file_status(a.path())?.storage_policy.ufs_only());
+        store_legacy_ack(t, &a)?;
+
+        transfer(t, load(t, "a", "refill-legacy")).await?;
+        let refilled = cached(t, &a).await?;
+        assert!(refilled.storage_policy.both_exists());
+        let ack = ack_json(t, &a)?;
+        assert!(ack.contains(r#""verified":true"#), "{ack}");
+        assert_eq!(t.read(&a).await?, DATA);
+        t.wait_free_ready(&a).await?;
+        assert_eq!(t.master.free(a.path(), false)?.inodes, 1);
+        assert!(t.master.file_status(a.path())?.storage_policy.ufs_only());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires disposable MinIO"]
+fn read_refill_of_legacy_ack_stays_unverified() -> CommonResult<()> {
+    run(true, async |t| {
+        let a = Path::from("/m/a");
+        t.seed(&a, false).await?;
+        assert_eq!(t.master.free(a.path(), false)?.inodes, 1);
+        assert!(t.master.file_status(a.path())?.storage_policy.ufs_only());
+        store_legacy_ack(t, &a)?;
+
+        assert_eq!(t.read(&a).await?, DATA);
+        timeout(WAIT, async {
+            while !t.fs.cv().get_block_locations(&a).await.is_ok_and(|f| {
+                f.storage_policy.both_exists() && f.is_complete && !f.block_locs.is_empty()
+            }) {
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await?;
+        t.drain().await?;
+        assert!(t.master.file_status(a.path())?.storage_policy.both_exists());
+        assert_eq!(t.read(&a).await?, DATA);
+        assert_eq!(t.master.free(a.path(), false)?.inodes, 0);
+        assert!(t.master.file_status(a.path())?.storage_policy.both_exists());
+        assert_eq!(t.read(&a).await?, DATA);
+
+        let progress = load_attempt_with(t, "a", "task", 1, true).await?;
+        assert_eq!(progress.state, WorkerTaskState::Failed, "{progress:?}");
+        assert_no_transfer_temp(t)?;
+        assert_eq!(t.read(&a).await?, DATA);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires disposable MinIO"]
+fn verified_upload_free_refill_and_overwrite_roundtrip() -> CommonResult<()> {
+    run(false, async |t| {
+        let a = Path::from("/m/a");
+        let old = t.seed(&a, false).await?;
+        assert_eq!(t.master.free(a.path(), false)?.inodes, 1);
+        assert!(t.master.file_status(a.path())?.storage_policy.ufs_only());
+
+        transfer(t, load(t, "a", "verified-refill")).await?;
+        let refilled = cached(t, &a).await?;
+        assert!(refilled.storage_policy.both_exists());
+        assert_eq!(t.read(&a).await?, DATA);
+
+        let progress = load_attempt_with(t, "a", "task", 1, true).await?;
+        assert_eq!(progress.state, WorkerTaskState::Completed, "{progress:?}");
+        let new = cached(t, &a).await?;
+        assert!(new.storage_policy.both_exists());
+        assert!(new.content_version() > old.content_version());
+        assert_eq!(t.read(&a).await?, DATA);
+        t.wait_free_ready(&a).await?;
+        assert_eq!(t.master.free(a.path(), false)?.inodes, 1);
         Ok(())
     })
 }

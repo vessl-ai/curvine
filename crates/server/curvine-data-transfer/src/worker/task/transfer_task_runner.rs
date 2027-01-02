@@ -358,7 +358,12 @@ impl TransferTaskRunner {
                 {
                     return err_box!("S3 object changed before upload acknowledgement");
                 }
-                attrs.ufs_etag = receipt.filter(|tag| head == Some(*tag)).map(str::to_owned);
+                if let (Some(tag), Some(head)) = (receipt, head) {
+                    if tag == head {
+                        attrs.ufs_etag = Some(tag.to_owned());
+                        attrs.ufs_etag_verified = true;
+                    }
+                }
                 self.fs
                     .fs_client()
                     .set_attr_if_current(stream.reader.path(), attrs, Some(stream.reader.status()))
@@ -884,6 +889,7 @@ impl TransferTaskRunner {
         let mut attrs = self.cv_commit_attr_opts(source.mtime, true);
         if let Some(old) = expected {
             attrs.ufs_etag = source.etag.clone();
+            attrs.ufs_etag_verified = source.etag.is_some();
             if old.storage_policy.ufs_only() {
                 attrs.ttl_ms = None;
                 attrs.ttl_action = None;

@@ -1184,7 +1184,7 @@ impl MasterFilesystem {
         let ack = file
             .ufs_ack()
             .ok_or_else(|| FsError::in_progress_msg("S3 upload has not been acknowledged"))?;
-        if file.current_ack(inode.last_ufs_op_id()).is_none() || ack.etag.is_none() {
+        if file.current_ack(inode.last_ufs_op_id()).is_none() {
             return Ok(None);
         }
         if (LocalTime::mills() as i64).saturating_sub(ack.ack_ms) < self.free_grace_ms() as i64 {
@@ -4888,6 +4888,7 @@ impl MasterFilesystem {
                     etag: opts.ufs_etag.clone(),
                     ack_ms: LocalTime::mills() as i64,
                     op_id: inode.last_ufs_op_id(),
+                    verified: opts.ufs_etag_verified && opts.ufs_etag.is_some(),
                 };
                 opts.add_x_attr.insert(
                     crate::master::meta::inode::INTERNAL_UFS_ACK.to_string(),

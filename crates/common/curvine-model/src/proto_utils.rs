@@ -698,6 +698,7 @@ impl ProtoUtils {
             remove_x_attr: opts.remove_x_attr,
             ufs_mtime: opts.ufs_mtime,
             ufs_etag: opts.ufs_etag,
+            ufs_etag_verified: Some(opts.ufs_etag_verified),
         }
     }
 
@@ -716,6 +717,7 @@ impl ProtoUtils {
             remove_x_attr: opts.remove_x_attr,
             ufs_mtime: opts.ufs_mtime,
             ufs_etag: opts.ufs_etag,
+            ufs_etag_verified: opts.ufs_etag_verified.unwrap_or(false),
         }
     }
 

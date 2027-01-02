@@ -40,6 +40,8 @@ pub struct UfsAck {
     pub ack_ms: i64,
     #[serde(default)]
     pub op_id: u64,
+    #[serde(default)]
+    pub verified: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +316,8 @@ impl InodeFile {
                 && ack.len == self.len
                 && ack.ufs_mtime == self.storage_policy.ufs_mtime
                 && ack.op_id >= last_op_id
+                && ack.verified
+                && ack.etag.is_some()
         })
     }
 
