@@ -744,6 +744,7 @@ mod tests {
             add_x_attr: std::collections::HashMap::new(),
             remove_x_attr: vec![],
             ufs_mtime: None,
+            ..Default::default()
         };
         let result = fs.set_attr(&test_file, opts).await;
         assert!(
@@ -787,6 +788,7 @@ mod tests {
             add_x_attr: std::collections::HashMap::new(),
             remove_x_attr: vec![],
             ufs_mtime: None,
+            ..Default::default()
         };
         let result = fs.set_attr(&test_file, opts).await;
         assert!(result.is_ok(), "Failed to set owner: {:?}", result.err());
@@ -826,6 +828,7 @@ mod tests {
             add_x_attr: std::collections::HashMap::new(),
             remove_x_attr: vec![],
             ufs_mtime: None,
+            ..Default::default()
         };
         let result = fs.set_attr(&test_file, opts).await;
         assert!(
@@ -1300,6 +1303,7 @@ mod tests {
             add_x_attr: std::collections::HashMap::new(),
             remove_x_attr: vec![],
             ufs_mtime: None,
+            ..Default::default()
         };
         fs.set_attr(&test_file, opts).await.unwrap();
 

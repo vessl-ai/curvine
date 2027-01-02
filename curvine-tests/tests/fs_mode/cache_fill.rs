@@ -988,3 +988,46 @@ fn verified_upload_free_refill_and_overwrite_roundtrip() -> CommonResult<()> {
         Ok(())
     })
 }
+
+#[test]
+#[ignore = "requires disposable MinIO"]
+fn cv_export_verifies_a_legacy_ack() -> CommonResult<()> {
+    run(false, async |t| {
+        let a = Path::from("/m/a");
+        t.seed(&a, false).await?;
+        store_legacy_ack(t, &a)?;
+        let before = t.master.file_status(a.path())?;
+        assert!(before.storage_policy.both_exists());
+        assert!(!ack_json(t, &a)?.contains(r#""verified":true"#));
+
+        let source = Path::from("/m/a");
+        let target = t.fs.toggle_path(&source, true).await?.unwrap();
+        let mut command = TransferCommand {
+            kind: TransferKind::Export,
+            source_path: source.clone_uri(),
+            target_path: target.clone_uri(),
+            client_request_id: TransferCommand::default_client_request_id_with_overwrite(
+                TransferKind::Export,
+                source.clone_uri(),
+                target.clone_uri(),
+                true,
+            ),
+            submitter: "curvine-cli".to_string(),
+            tenant: String::new(),
+            options: Default::default(),
+            files: Vec::new(),
+        };
+        command.set_overwrite(true);
+        transfer(t, command).await?;
+
+        let after = t.master.file_status(a.path())?;
+        assert_eq!(after.content_version(), before.content_version());
+        assert!(ack_json(t, &a)?.contains(r#""verified":true"#));
+        assert_eq!(t.read(&a).await?, DATA);
+        assert_eq!(t.s3("read", "a"), DATA);
+        t.wait_free_ready(&a).await?;
+        assert_eq!(t.master.free(a.path(), false)?.inodes, 1);
+        assert!(t.master.file_status(a.path())?.storage_policy.ufs_only());
+        Ok(())
+    })
+}
